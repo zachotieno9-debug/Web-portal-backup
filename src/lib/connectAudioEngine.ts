@@ -1,22 +1,34 @@
-import { ConnectionQuality, ConnectionState, Track } from 'livekit-client';
-import type { AudioCaptureOptions, AudioPreset } from 'livekit-client';
-import type { AudioReceiverStats, AudioSenderStats } from 'livekit-client';
+import { ConnectionQuality, ConnectionState, Track, VideoPresets } from 'livekit-client';
+import type {
+  AudioCaptureOptions,
+  AudioPreset,
+  AudioProcessorOptions,
+  AudioReceiverStats,
+  AudioSenderStats,
+  TrackProcessor,
+  VideoCaptureOptions,
+} from 'livekit-client';
 
 /**
  * Success Allies Connect — Advanced Adaptive Audio Engine
  *
- * Centralizes WebRTC capture/encoding presets, successive-sample stats delta
- * analysis, root-cause audio health classification, safe volume clamping,
- * duplicate-track/companion mic-ownership coordination, and recovery cooldowns.
+ * Centralizes WebRTC capture/encoding presets, bounded adaptive speech leveling,
+ * successive-sample stats delta analysis, root-cause audio health classification,
+ * safe volume clamping, duplicate-track/companion mic-ownership coordination,
+ * and circuit-breaker recovery guards.
  */
 
 export const CONNECT_AUDIO_CAPTURE_DEFAULTS: AudioCaptureOptions = {
   echoCancellation: true,
   noiseSuppression: true,
   autoGainControl: true,
-  channelCount: 1,
-  sampleRate: 48000,
-  sampleSize: 16,
+  channelCount: { ideal: 1 },
+  sampleRate: { ideal: 48000 },
+  sampleSize: { ideal: 16 },
+};
+
+export const CONNECT_VIDEO_CAPTURE_DEFAULTS: VideoCaptureOptions = {
+  resolution: VideoPresets.h540.resolution,
 };
 
 export const CONNECT_SPEECH_AUDIO_PRESET: AudioPreset = {
@@ -759,3 +771,298 @@ export function saveStoredParticipantVolumes(volumes: Record<string, number>): v
     // Ignore
   }
 }
+
+export const ADAPTIVE_MIC_GAIN_MIN = 0.75;
+export const ADAPTIVE_MIC_GAIN_MAX = 2.0;
+
+/**
+ * Compute bounded adaptive digital trim gain for weak Android microphones.
+ * Invariants:
+ *  - Strictly clamped to [0.75, 2.0] (+6 dB max).
+ *  - NEVER boosts gain when packetLossPct >= 4% or when the room is reconnecting.
+ *  - Immediately backs off on clipping peaks (>= 0.90) to avoid distortion.
+ */
+export function computeSafeAdaptiveMicGain(params: {
+  currentGain: number;
+  sample: MicLevelSample;
+  consecutiveWeakSamples: number;
+  packetLossPct: number;
+  micOn: boolean;
+  localHold: boolean;
+  roomState?: ConnectionState;
+}): number {
+  const safeCurrent = Math.min(
+    ADAPTIVE_MIC_GAIN_MAX,
+    Math.max(ADAPTIVE_MIC_GAIN_MIN, Number.isFinite(params.currentGain) ? params.currentGain : 1.0)
+  );
+
+  if (!params.micOn || params.localHold) {
+    return 1.0;
+  }
+
+  // Always protect against clipping regardless of network state
+  if (params.sample.classification === 'clipped' || params.sample.peak >= 0.9) {
+    return Math.max(ADAPTIVE_MIC_GAIN_MIN, Math.round((safeCurrent - 0.18) * 100) / 100);
+  }
+
+  // Never boost microphone gain to compensate for network packet loss or reconnection
+  const networkLostOrDegraded =
+    params.packetLossPct >= 4 ||
+    params.roomState === ConnectionState.Reconnecting ||
+    params.roomState === ConnectionState.SignalReconnecting;
+  if (networkLostOrDegraded) {
+    return safeCurrent;
+  }
+
+  // Only raise gain gently when true vocal speech is sustained weak and well below clipping
+  if (
+    params.consecutiveWeakSamples >= 5 &&
+    params.sample.rms > 0.0008 &&
+    params.sample.rms < 0.015 &&
+    params.sample.peak < 0.35
+  ) {
+    return Math.min(ADAPTIVE_MIC_GAIN_MAX, Math.round((safeCurrent + 0.12) * 100) / 100);
+  }
+
+  // Gradually normalize back toward 1.0 when input is healthy with strong peaks
+  if (params.sample.classification === 'healthy' && params.sample.peak >= 0.5 && safeCurrent > 1.02) {
+    return Math.max(1.0, Math.round((safeCurrent - 0.06) * 100) / 100);
+  }
+
+  return Math.round(safeCurrent * 100) / 100;
+}
+
+/**
+ * LiveKit LocalAudioTrack processor that adds gentle 85 Hz rumble filtering,
+ * bounded adaptive vocal trim (+6 dB ceiling), mild speech compression,
+ * and a -1.5 dBFS brickwall peak limiter while leaving hardware AEC/NS/AGC intact.
+ */
+export class AdaptiveSpeechLevelProcessor
+  implements TrackProcessor<Track.Kind.Audio, AudioProcessorOptions>
+{
+  name = 'connect-adaptive-speech-leveler';
+  processedTrack?: MediaStreamTrack;
+
+  private audioContext: AudioContext | null = null;
+  private sourceNode: MediaStreamAudioSourceNode | null = null;
+  private highPassFilter: BiquadFilterNode | null = null;
+  private trimGainNode: GainNode | null = null;
+  private compressorNode: DynamicsCompressorNode | null = null;
+  private limiterNode: DynamicsCompressorNode | null = null;
+  private destinationNode: MediaStreamAudioDestinationNode | null = null;
+  private targetGain = 1.0;
+
+  async init(opts: AudioProcessorOptions): Promise<void> {
+    this.buildGraph(opts);
+  }
+
+  async restart(opts: AudioProcessorOptions): Promise<void> {
+    this.teardownNodes();
+    this.buildGraph(opts);
+  }
+
+  async destroy(): Promise<void> {
+    this.teardownNodes();
+  }
+
+  setTargetGain(nextGain: number): void {
+    const clamped = Math.min(
+      ADAPTIVE_MIC_GAIN_MAX,
+      Math.max(ADAPTIVE_MIC_GAIN_MIN, Number.isFinite(nextGain) ? nextGain : 1.0)
+    );
+    this.targetGain = clamped;
+    if (this.trimGainNode && this.audioContext) {
+      try {
+        this.trimGainNode.gain.setTargetAtTime(clamped, this.audioContext.currentTime, 0.08);
+      } catch {
+        this.trimGainNode.gain.value = clamped;
+      }
+    }
+  }
+
+  getTargetGain(): number {
+    return this.targetGain;
+  }
+
+  private buildGraph(opts: AudioProcessorOptions): void {
+    const ctx = opts.audioContext;
+    this.audioContext = ctx;
+
+    const inputStream = new MediaStream([opts.track]);
+    const source = ctx.createMediaStreamSource(inputStream);
+
+    const highPass = ctx.createBiquadFilter();
+    highPass.type = 'highpass';
+    highPass.frequency.value = 85;
+    highPass.Q.value = 0.707;
+
+    const trimGain = ctx.createGain();
+    trimGain.gain.value = this.targetGain;
+
+    // Subtle vocal leveling without pumping background noise
+    const compressor = ctx.createDynamicsCompressor();
+    compressor.threshold.value = -22;
+    compressor.knee.value = 18;
+    compressor.ratio.value = 3;
+    compressor.attack.value = 0.006;
+    compressor.release.value = 0.16;
+
+    // Soft brickwall safety limiter (-1.5 dBFS ceiling) prevents harsh distortion
+    const limiter = ctx.createDynamicsCompressor();
+    limiter.threshold.value = -1.5;
+    limiter.knee.value = 0;
+    limiter.ratio.value = 20;
+    limiter.attack.value = 0.001;
+    limiter.release.value = 0.05;
+
+    const destination = ctx.createMediaStreamDestination();
+
+    source.connect(highPass);
+    highPass.connect(trimGain);
+    trimGain.connect(compressor);
+    compressor.connect(limiter);
+    limiter.connect(destination);
+
+    this.sourceNode = source;
+    this.highPassFilter = highPass;
+    this.trimGainNode = trimGain;
+    this.compressorNode = compressor;
+    this.limiterNode = limiter;
+    this.destinationNode = destination;
+    this.processedTrack = destination.stream.getAudioTracks()[0];
+  }
+
+  private teardownNodes(): void {
+    try {
+      this.sourceNode?.disconnect();
+    } catch {
+      // Ignore
+    }
+    try {
+      this.highPassFilter?.disconnect();
+    } catch {
+      // Ignore
+    }
+    try {
+      this.trimGainNode?.disconnect();
+    } catch {
+      // Ignore
+    }
+    try {
+      this.compressorNode?.disconnect();
+    } catch {
+      // Ignore
+    }
+    try {
+      this.limiterNode?.disconnect();
+    } catch {
+      // Ignore
+    }
+    try {
+      this.processedTrack?.stop();
+    } catch {
+      // Ignore
+    }
+    this.sourceNode = null;
+    this.highPassFilter = null;
+    this.trimGainNode = null;
+    this.compressorNode = null;
+    this.limiterNode = null;
+    this.destinationNode = null;
+    this.processedTrack = undefined;
+  }
+}
+
+/**
+ * Decide whether a local MediaStreamTrack 'ended' event warrants switching the room
+ * into Hold Mode vs safely attempting microphone track recovery first.
+ * Prevents Bluetooth headset switches, brief Android audio route transitions,
+ * or screen sharing from falsely muting incoming remote voices.
+ */
+export function shouldTriggerHoldOnTrackEnd(params: {
+  intentionalMute: boolean;
+  alreadyOnHold: boolean;
+  externalAppLaunchActive: boolean;
+  screenSharingActive: boolean;
+  recentDeviceChange: boolean;
+  priorRestartAttempted: boolean;
+  pageHidden?: boolean;
+}): 'ignore' | 'attempt_track_recovery' | 'engage_hold' {
+  if (params.intentionalMute || params.alreadyOnHold) {
+    return 'ignore';
+  }
+  if (
+    params.externalAppLaunchActive ||
+    params.screenSharingActive ||
+    params.recentDeviceChange ||
+    params.pageHidden ||
+    !params.priorRestartAttempted
+  ) {
+    return 'attempt_track_recovery';
+  }
+  return 'engage_hold';
+}
+
+/**
+ * Detect silent media stalls where a remote participant is subscribed & unmuted
+ * (and actively speaking or present), yet 0 RTP audio packets arrived in the delta window.
+ */
+export function detectZeroPacketMediaStall(params: {
+  audioMuted: boolean;
+  hasSubscribedAudioTrack: boolean;
+  isSpeaking: boolean;
+  delta: ReceiverAudioDeltaMetrics | null;
+}): boolean {
+  if (params.audioMuted || !params.hasSubscribedAudioTrack || !params.delta) {
+    return false;
+  }
+  return params.isSpeaking && params.delta.deltaPacketsReceived === 0;
+}
+
+export interface RemoteAudioIssueSummary {
+  hasIssue: boolean;
+  label: string;
+  affectedNames: string[];
+  primaryOrigin: AudioProblemOrigin;
+}
+
+/**
+ * Aggregate per-participant audio diagnostics into a single discreet, actionable room hint.
+ */
+export function summarizeRemoteAudioIssues(
+  diags: Record<string, ParticipantAudioDiagnostics>
+): RemoteAudioIssueSummary {
+  const entries = Object.values(diags).filter(
+    (d) => d.tier === 'Poor' || d.tier === 'Reconnecting'
+  );
+  if (entries.length === 0) {
+    return {
+      hasIssue: false,
+      label: '',
+      affectedNames: [],
+      primaryOrigin: 'none',
+    };
+  }
+
+  const affectedNames = entries.map((d) => d.identity);
+  const first = entries[0];
+  let causeText = 'poor network conditions';
+  if (first.origin === 'sender') {
+    causeText = 'weak microphone input';
+  } else if (first.origin === 'playback' || first.origin === 'receiver') {
+    causeText = 'local playback problems';
+  }
+
+  const who =
+    affectedNames.length === 1
+      ? affectedNames[0]
+      : `${affectedNames[0]} +${affectedNames.length - 1} other`;
+
+  return {
+    hasIssue: true,
+    label: `Audio notice for ${who}: ${causeText}.`,
+    affectedNames,
+    primaryOrigin: first.origin,
+  };
+}
+

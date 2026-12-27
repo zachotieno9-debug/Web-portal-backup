@@ -784,11 +784,19 @@ export async function updateOwnProfile(params: {
       });
     }
     await batch.commit();
-    // Best-effort avatar sync to public member directory so meetings & directory show the photo
-    void updateDoc(doc(db, 'directory', params.uid), {
-      profilePictureUrl: safePictureUrl,
-      updatedAt: serverTimestamp(),
-    }).catch(() => undefined);
+    // Sync avatar to public member directory so meetings, announcements, attendance & directory reflect it immediately
+    const dirRef = doc(db, 'directory', params.uid);
+    const dirSnap = await getDoc(dirRef).catch(() => null);
+    if (dirSnap?.exists()) {
+      try {
+        await updateDoc(dirRef, {
+          profilePictureUrl: safePictureUrl,
+          updatedAt: serverTimestamp(),
+        });
+      } catch (dirErr) {
+        console.warn('Directory avatar sync notice:', dirErr);
+      }
+    }
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `users/${params.uid}`);
   }
@@ -6573,7 +6581,7 @@ export async function seedApproved2027FortnightlyMeetings(params: {
  * 4) Automatically queues Allies Dispatch SMS to all approved members cleanly without duplicating already-logged keys.
  */
 export async function ensureAndBroadcastFortnightlyMeetingNotice(params: {
-  wave: '08:10_EAT' | '21:00_EAT';
+  wave: '08:10_EAT' | '20:30_EAT' | '21:00_EAT';
   mondayIso: string;
   approvedMembers: DirectoryMember[];
   meetings: MeetingRecord[];
@@ -6626,7 +6634,7 @@ export async function ensureAndBroadcastFortnightlyMeetingNotice(params: {
     SCHEMA_LIMITS.AGENDA_MAX
   );
 
-  // Resolve or auto-generate unique live Connect meeting link
+  // Resolve or auto-generate unique live Connect meeting link (reused identically across 8:10 AM, 8:30 PM & 9:00 PM EAT)
   let connectMeeting = (params.connectMeetings || []).find(
     (cm) =>
       cm.scheduledDate === params.mondayIso &&
@@ -6643,7 +6651,7 @@ export async function ensureAndBroadcastFortnightlyMeetingNotice(params: {
     try {
       const created = await params.ensureConnectMeeting({
         title: meetingTitle,
-        description: `Automated ${params.wave.replace('_', ' ')} fortnightly schedule (${params.mondayIso} at 9:10 PM EAT).`,
+        description: `[AUTO_SCHEDULED_MONDAY] Automated ${params.wave.replace('_', ' ')} fortnightly schedule (${params.mondayIso}; link activates at 9:00 PM EAT for 9:10 PM EAT start).`,
         agenda: resolvedAgenda,
         scheduledDate: params.mondayIso,
         startTime: '21:10',
@@ -6666,7 +6674,8 @@ export async function ensureAndBroadcastFortnightlyMeetingNotice(params: {
   );
 
   const targets = params.approvedMembers.filter((m) => m.status === 'approved' && m.uid);
-  const waveSlug = params.wave === '08:10_EAT' ? '0810' : '2100';
+  const waveSlug =
+    params.wave === '08:10_EAT' ? '0810' : params.wave === '20:30_EAT' ? '2030' : '2100';
   const dateSlug = params.mondayIso.replace(/[^a-zA-Z0-9_-]/g, '_');
   const isOfficerActor = [
     'chairperson',
@@ -6679,7 +6688,14 @@ export async function ensureAndBroadcastFortnightlyMeetingNotice(params: {
   const waveHeader =
     params.wave === '08:10_EAT'
       ? `8:10 AM EAT Meeting Notice, Agenda & Link — Tonight 9:10 PM EAT (${params.mondayIso})`
-      : `9:00 PM EAT Final Agenda & Link Drop — Meeting Starts 9:10 PM EAT (${params.mondayIso})`;
+      : params.wave === '20:30_EAT'
+        ? `8:30 PM EAT Agenda & Link Reminder — Link Activates 9:00 PM EAT (${params.mondayIso})`
+        : `9:00 PM EAT Final Agenda & Active Link — Meeting Starts 9:10 PM EAT (${params.mondayIso})`;
+
+  const activationLine =
+    params.wave === '21:00_EAT'
+      ? 'Meeting Link Status: ACTIVE NOW (early entry open; official start 9:10 PM EAT)'
+      : 'Meeting Link Status: Locked until 9:00 PM EAT (early entry from 9:00 PM EAT; official start 9:10 PM EAT)';
 
   let noticePublished = false;
   if (isOfficerActor) {
@@ -6703,11 +6719,12 @@ export async function ensureAndBroadcastFortnightlyMeetingNotice(params: {
         const noticeBody = clamp(
           `Official Success Allies Fortnightly Meeting Notice (${params.mondayIso}).\n` +
             `Meeting Start Time: 9:10 PM EAT\n` +
+            `${activationLine}\n` +
             `Topic: ${meetingTitle}\n` +
             `Unique Meeting Link: ${primaryLink}${fallbackLine}\n\n` +
             `Scheduled Agenda (Prepare Ahead):\n${resolvedAgenda}\n\n` +
             `Note: Weekly KSh 200 contributions remain weekly every Monday.\n` +
-            `[ALLYMEMBER_MEETING_NOTICE | WAVE=${params.wave} | START=21:10_EAT | LINK=${primaryLink} | CADENCE=FORTNIGHTLY_14D]`,
+            `[ALLYMEMBER_MEETING_NOTICE | WAVE=${params.wave} | OPENS=21:00_EAT | START=21:10_EAT | LINK=${primaryLink} | CADENCE=FORTNIGHTLY_14D]`,
           SCHEMA_LIMITS.BODY_MAX
         );
         const batch = writeBatch(db);
@@ -6753,7 +6770,7 @@ export async function ensureAndBroadcastFortnightlyMeetingNotice(params: {
   // 2. Per-member AllyMember notification dispatch
   const agendaCompact = resolvedAgenda.replace(/\s+/g, ' ').slice(0, 220);
   const notifMessage = clamp(
-    `${meetingTitle} (${params.mondayIso}) starts at 9:10 PM EAT. Link: ${primaryLink} · Agenda: ${agendaCompact} [ALLYMEMBER_MEETING_NOTICE | WAVE=${params.wave} | START=21:10_EAT | SOUND_ALERT=21:10_EAT | LINK=${primaryLink} | CADENCE=FORTNIGHTLY_14D]`,
+    `${meetingTitle} (${params.mondayIso}) starts at 9:10 PM EAT (${params.wave === '21:00_EAT' ? 'link active now' : 'link activates 9:00 PM EAT'}). Link: ${primaryLink} · Agenda: ${agendaCompact} [ALLYMEMBER_MEETING_NOTICE | WAVE=${params.wave} | OPENS=21:00_EAT | START=21:10_EAT | SOUND_ALERT=21:10_EAT | LINK=${primaryLink} | CADENCE=FORTNIGHTLY_14D]`,
     600
   );
 
@@ -6796,8 +6813,10 @@ export async function ensureAndBroadcastFortnightlyMeetingNotice(params: {
           .slice(0, 128);
         const smsText =
           params.wave === '08:10_EAT'
-            ? `Success Allies (${params.mondayIso}): Hi ${firstName}, our fortnightly meeting holds tonight at 9:10 PM EAT. Topic: ${shortAgendaTopic}. View agenda & join link on AllyMember or ${primaryLink}`
-            : `Success Allies 9:00 PM EAT Alert: Hi ${firstName}, meeting "${shortAgendaTopic}" starts in 10 mins (9:10 PM EAT). Join now: ${primaryLink}`;
+            ? `Success Allies (${params.mondayIso}): Hi ${firstName}, our fortnightly meeting holds tonight at 9:10 PM EAT (link activates 9:00 PM EAT). Topic: ${shortAgendaTopic}. Agenda & link: ${primaryLink}`
+            : params.wave === '20:30_EAT'
+              ? `Success Allies 8:30 PM Reminder: Hi ${firstName}, tonight's meeting "${shortAgendaTopic}" starts at 9:10 PM EAT. Link activates at 9:00 PM EAT: ${primaryLink}`
+              : `Success Allies 9:00 PM EAT Alert: Hi ${firstName}, meeting link is now ACTIVE for "${shortAgendaTopic}" (starts 9:10 PM EAT). Join now: ${primaryLink}`;
         return {
           eventKey,
           memberUid: m.uid,

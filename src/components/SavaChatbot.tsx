@@ -114,6 +114,7 @@ import {
   reverseTransaction,
   saveMeeting,
   saveMinutes,
+  shortenExternalAppLaunchGrace,
   submitPaymentMpesaCode,
   submitSelfAttendanceCheckIn,
 } from '../lib/portalService';
@@ -415,12 +416,14 @@ type ActivePanelTab = 'chat' | 'directory' | 'mpesa' | 'reversal' | 'minutes';
 
 function nowTimeLabel(): string {
   try {
-    return new Intl.DateTimeFormat('en-KE', {
+    return `${new Intl.DateTimeFormat('en-KE', {
+      timeZone: 'Africa/Nairobi',
       hour: '2-digit',
       minute: '2-digit',
-    }).format(new Date());
+      hour12: false,
+    }).format(new Date())} EAT`;
   } catch {
-    return new Date().toTimeString().slice(0, 5);
+    return `${new Date().toTimeString().slice(0, 5)} EAT`;
   }
 }
 
@@ -712,6 +715,16 @@ export function SavaChatbot({
     };
   }, []);
 
+  useEffect(() => {
+    if (!cameraModalOpen) return;
+    const videoEl = videoRef.current;
+    const stream = mediaStreamRef.current;
+    if (videoEl && stream && videoEl.srcObject !== stream) {
+      videoEl.srcObject = stream;
+      void videoEl.play().catch(() => undefined);
+    }
+  }, [cameraModalOpen, cameraStarting]);
+
   const stopCameraStream = () => {
     if (mediaStreamRef.current) {
       mediaStreamRef.current.getTracks().forEach((t) => t.stop());
@@ -730,6 +743,7 @@ export function SavaChatbot({
   };
 
   const openInPageCamera = async () => {
+    markExternalAppLaunchWindow(300_000);
     setCameraError('');
     setCameraModalOpen(true);
     if (
@@ -745,13 +759,21 @@ export function SavaChatbot({
     setCameraStarting(true);
     try {
       stopCameraStream();
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: 'environment' } },
-        audio: false,
-      });
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: 'environment' } },
+          audio: false,
+        });
+      } catch {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: true,
+          audio: false,
+        });
+      }
       mediaStreamRef.current = stream;
       window.setTimeout(() => {
-        if (videoRef.current) {
+        if (videoRef.current && videoRef.current.srcObject !== stream) {
           videoRef.current.srcObject = stream;
           void videoRef.current.play().catch(() => {});
         }
@@ -962,10 +984,13 @@ export function SavaChatbot({
   };
 
   const handleImagePicked = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    shortenExternalAppLaunchGrace(30_000);
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-    if (!file.type.startsWith('image/')) {
+    const mime = (file.type || '').toLowerCase();
+    const hasImageExt = /\.(jpe?g|png|webp|gif|bmp|avif|heic|heif)$/i.test(file.name || '');
+    if (mime && !mime.startsWith('image/') && mime !== 'application/octet-stream' && !hasImageExt) {
       setActionNotice('Please choose an image or photo file (JPG/PNG).');
       return;
     }
@@ -4014,11 +4039,15 @@ ${roleContextParts.join('\n')}`;
               ref={fileInputRef}
               type="file"
               accept="image/*"
+              data-allow-background-picker="true"
+              onClick={() => markExternalAppLaunchWindow(300_000)}
               onChange={(e) => void handleImagePicked(e)}
               className="hidden"
             />
             <button
               type="button"
+              data-allow-background-picker="true"
+              onPointerDown={() => markExternalAppLaunchWindow(300_000)}
               onClick={() => void openInPageCamera()}
               aria-label="Take or attach photo"
               title="In-app camera / Upload photo"
@@ -4108,7 +4137,12 @@ ${roleContextParts.join('\n')}`;
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <button
                   type="button"
-                  onClick={() => fileInputRef.current?.click()}
+                  data-allow-background-picker="true"
+                  onPointerDown={() => markExternalAppLaunchWindow(300_000)}
+                  onClick={() => {
+                    markExternalAppLaunchWindow(300_000);
+                    fileInputRef.current?.click();
+                  }}
                   className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] rounded-xl border border-[#DCE5DC] dark:border-[#2A3D30] text-xs font-semibold text-[#14231B] dark:text-[#EAF2EC] hover:bg-[#F3F6F3] dark:hover:bg-[#223528] cursor-pointer"
                 >
                   <ImagePlus className="w-4 h-4" />

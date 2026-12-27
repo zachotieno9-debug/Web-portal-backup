@@ -303,6 +303,18 @@
       },
       "required": ["mpesaReference", "receiptNumber", "memberUid", "amountKes", "issuedByUid", "createdAt"]
     },
+    "ReceiptCounterRecord": {
+      "title": "ReceiptCounterRecord",
+      "description": "Monotonic backend-managed sequence counter guaranteeing permanent, non-reusable SA-YYYY-XXXXXX receipt numbers.",
+      "type": "object",
+      "properties": {
+        "lastSequence": { "type": "integer" },
+        "lastReceiptNumber": { "type": "string", "minLength": 3, "maxLength": 40 },
+        "updatedByUid": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["lastSequence", "lastReceiptNumber", "updatedAt"]
+    },
     "LoanRecord": {
       "title": "LoanRecord",
       "description": "Member loan applications, SAVA assessment snapshot, two-stage Treasurer/Chairperson review, disbursement, overdue monitoring, recovery, and clearance.",
@@ -1158,6 +1170,10 @@
     "/mpesaReceiptLocks/{mpesaRef}": {
       "schema": { "$ref": "#/entities/MpesaReceiptLockRecord" },
       "description": "Atomic M-Pesa transaction uniqueness locks preventing duplicate digital receipts."
+    },
+    "/receiptCounters/{counterId}": {
+      "schema": { "$ref": "#/entities/ReceiptCounterRecord" },
+      "description": "Monotonic receipt sequence counter ensuring unique, never-reused SA-YYYY-XXXXXX numbers."
     },
     "/loans/{loanId}": {
       "schema": { "$ref": "#/entities/LoanRecord" },

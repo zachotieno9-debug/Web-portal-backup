@@ -483,10 +483,11 @@ export function verifyDigitalReceiptAuthenticity(params: {
   }
 
   const baseParsed = parseReceiptVerificationInput(params.queryInput);
+  const overrides = params.claimedOverrides;
   const parsed: ParsedReceiptVerificationQuery = {
     ...baseParsed,
-    ...params.claimedOverrides,
-    receiptNumber: (params.claimedOverrides?.receiptNumber || baseParsed.receiptNumber || '')
+    ...overrides,
+    receiptNumber: (baseParsed.receiptNumber || overrides?.receiptNumber || '')
       .trim()
       .toUpperCase(),
   };
@@ -495,7 +496,7 @@ export function verifyDigitalReceiptAuthenticity(params: {
     return {
       verdict: 'not_found',
       headline: 'Enter a Receipt Number or QR Payload',
-      summary: 'Provide a receipt number (e.g. SA-2026-000185) or scan/paste an official QR link.',
+      summary: 'Provide a receipt number (e.g. SA-2026-000185) or scan/upload an official receipt.',
       matchedReceipt: null,
       matchedTransaction: null,
       matchedContribution: null,
@@ -509,13 +510,18 @@ export function verifyDigitalReceiptAuthenticity(params: {
       (r) => r.receiptNumber.trim().toUpperCase() === parsed.receiptNumber
     ) ||
     params.receipts.find((r) => r.transactionId.trim().toUpperCase() === parsed.receiptNumber) ||
+    (overrides?.receiptNumber
+      ? params.receipts.find(
+          (r) => r.receiptNumber.trim().toUpperCase() === overrides.receiptNumber!.trim().toUpperCase()
+        ) || null
+      : null) ||
     null;
 
   if (!matchedReceipt) {
     return {
       verdict: 'not_found',
-      headline: 'SUSPECTED FORGERY / NOT IN OFFICIAL LEDGER',
-      summary: `No digital receipt matching "${parsed.receiptNumber}" exists in the official Success Allies Firestore ledger. Do NOT accept unverified screenshots or altered PDFs.`,
+      headline: 'INVALID RECEIPT — RECEIPT IS NOT VALID',
+      summary: `Invalid receipt: No digital receipt matching "${parsed.receiptNumber}" exists in the official Success Allies Firestore ledger. Do NOT accept unverified screenshots or altered PDFs.`,
       matchedReceipt: null,
       matchedTransaction: null,
       matchedContribution: null,
@@ -524,7 +530,7 @@ export function verifyDigitalReceiptAuthenticity(params: {
         {
           label: 'Official Firestore Receipt Registry',
           passed: false,
-          detail: `Receipt "${parsed.receiptNumber}" was not issued by any authorized Success Allies Finance Officer.`,
+          detail: `Receipt "${parsed.receiptNumber}" does not match any official receipt issued in your dashboard.`,
         },
       ],
     };
@@ -570,28 +576,67 @@ export function verifyDigitalReceiptAuthenticity(params: {
         parsed.claimedSeal === matchedReceipt.signature.toUpperCase()
       : false);
 
-  const amountMatchOk =
-    parsed.claimedAmountKes === undefined ||
-    Math.round(parsed.claimedAmountKes * 100) === Math.round(matchedReceipt.amountKes * 100);
+  const officialReceiptNo = matchedReceipt.receiptNumber.trim().toUpperCase();
+  const baseReceiptNo = baseParsed.receiptNumber.trim().toUpperCase();
+  const overrideReceiptNo = (overrides?.receiptNumber || '').trim().toUpperCase();
+  const receiptNumberMismatch = Boolean(
+    (baseReceiptNo && overrideReceiptNo && baseReceiptNo !== overrideReceiptNo) ||
+      (overrideReceiptNo && overrideReceiptNo !== officialReceiptNo)
+  );
 
-  const qTx = (parsed.claimedTxId || '').trim().toUpperCase();
-  const txMatchOk =
-    !qTx ||
-    qTx === matchedReceipt.transactionId.trim().toUpperCase() ||
-    (Boolean(matchedReceipt.mpesaReference) &&
-      qTx === matchedReceipt.mpesaReference!.trim().toUpperCase());
+  // Cross-check both QR payload claims and visible PDF text overrides against the authoritative receipt
+  const officialAmtCents = Math.round(matchedReceipt.amountKes * 100);
+  const baseAmtMismatch =
+    baseParsed.claimedAmountKes !== undefined &&
+    Math.round(baseParsed.claimedAmountKes * 100) !== officialAmtCents;
+  const overrideAmtMismatch =
+    overrides?.claimedAmountKes !== undefined &&
+    Math.round(overrides.claimedAmountKes * 100) !== officialAmtCents;
+  const amountMatchOk = !baseAmtMismatch && !overrideAmtMismatch;
+  const offendingAmountKes = overrideAmtMismatch
+    ? overrides?.claimedAmountKes
+    : baseParsed.claimedAmountKes;
 
-  const qMemberName = (parsed.claimedMemberName || '').trim().toUpperCase();
-  const memberNameMatchOk =
-    !qMemberName || qMemberName === (matchedReceipt.memberName || '').trim().toUpperCase();
+  const officialTxId = matchedReceipt.transactionId.trim().toUpperCase();
+  const officialMpesaRef = (matchedReceipt.mpesaReference || '').trim().toUpperCase();
+  const matchesOfficialTx = (val: string) =>
+    !val || val === officialTxId || (Boolean(officialMpesaRef) && val === officialMpesaRef);
+  const baseTx = (baseParsed.claimedTxId || '').trim().toUpperCase();
+  const overrideTx = (overrides?.claimedTxId || '').trim().toUpperCase();
+  const baseTxMismatch = Boolean(baseTx && !matchesOfficialTx(baseTx));
+  const overrideTxMismatch = Boolean(overrideTx && !matchesOfficialTx(overrideTx));
+  const txMatchOk = !baseTxMismatch && !overrideTxMismatch;
+  const offendingTx = overrideTxMismatch ? overrides?.claimedTxId : baseParsed.claimedTxId;
 
-  const qMemberCode = (parsed.claimedMemberCode || '').trim().toUpperCase();
-  const memberCodeMatchOk =
-    !qMemberCode || qMemberCode === (matchedReceipt.memberCode || '').trim().toUpperCase();
+  const officialMemberName = (matchedReceipt.memberName || '').trim().toUpperCase();
+  const baseName = (baseParsed.claimedMemberName || '').trim().toUpperCase();
+  const overrideName = (overrides?.claimedMemberName || '').trim().toUpperCase();
+  const baseNameMismatch = Boolean(baseName && baseName !== officialMemberName);
+  const overrideNameMismatch = Boolean(overrideName && overrideName !== officialMemberName);
+  const memberNameMatchOk = !baseNameMismatch && !overrideNameMismatch;
+  const offendingName = overrideNameMismatch
+    ? overrides?.claimedMemberName
+    : baseParsed.claimedMemberName;
 
-  const qCategory = (parsed.claimedCategory || '').trim().toUpperCase();
-  const categoryMatchOk =
-    !qCategory || qCategory === (matchedReceipt.category || '').trim().toUpperCase();
+  const officialMemberCode = (matchedReceipt.memberCode || '').trim().toUpperCase();
+  const baseCode = (baseParsed.claimedMemberCode || '').trim().toUpperCase();
+  const overrideCode = (overrides?.claimedMemberCode || '').trim().toUpperCase();
+  const baseCodeMismatch = Boolean(baseCode && baseCode !== officialMemberCode);
+  const overrideCodeMismatch = Boolean(overrideCode && overrideCode !== officialMemberCode);
+  const memberCodeMatchOk = !baseCodeMismatch && !overrideCodeMismatch;
+  const offendingCode = overrideCodeMismatch
+    ? overrides?.claimedMemberCode
+    : baseParsed.claimedMemberCode;
+
+  const officialCategory = (matchedReceipt.category || '').trim().toUpperCase();
+  const baseCategory = (baseParsed.claimedCategory || '').trim().toUpperCase();
+  const overrideCategory = (overrides?.claimedCategory || '').trim().toUpperCase();
+  const baseCategoryMismatch = Boolean(baseCategory && baseCategory !== officialCategory);
+  const overrideCategoryMismatch = Boolean(overrideCategory && overrideCategory !== officialCategory);
+  const categoryMatchOk = !baseCategoryMismatch && !overrideCategoryMismatch;
+  const offendingCategory = overrideCategoryMismatch
+    ? overrides?.claimedCategory
+    : baseParsed.claimedCategory;
 
   // Also cross-check against authoritative contribution/transaction if present in ledger
   const contribMatchesReceipt =
@@ -603,38 +648,45 @@ export function verifyDigitalReceiptAuthenticity(params: {
   const statusValidOk = matchedReceipt.status === 'valid';
 
   const fieldMismatches: ReceiptFieldMismatch[] = [];
+  if (receiptNumberMismatch) {
+    fieldMismatches.push({
+      field: 'Receipt Number (Document vs QR)',
+      presented: overrideReceiptNo || baseReceiptNo,
+      official: matchedReceipt.receiptNumber,
+    });
+  }
   if (!amountMatchOk) {
     fieldMismatches.push({
       field: 'Amount (KES)',
-      presented: `KES ${parsed.claimedAmountKes}`,
+      presented: `KES ${offendingAmountKes}`,
       official: `KES ${matchedReceipt.amountKes}`,
     });
   }
   if (!memberNameMatchOk) {
     fieldMismatches.push({
       field: 'Member Name',
-      presented: parsed.claimedMemberName || '',
+      presented: offendingName || '',
       official: matchedReceipt.memberName,
     });
   }
   if (!memberCodeMatchOk) {
     fieldMismatches.push({
       field: 'Member ID',
-      presented: parsed.claimedMemberCode || '',
+      presented: offendingCode || '',
       official: matchedReceipt.memberCode || 'N/A',
     });
   }
   if (!categoryMatchOk) {
     fieldMismatches.push({
       field: 'Payment Category',
-      presented: parsed.claimedCategory || '',
+      presented: offendingCategory || '',
       official: matchedReceipt.category,
     });
   }
   if (!txMatchOk) {
     fieldMismatches.push({
       field: 'M-Pesa / Tx Reference',
-      presented: parsed.claimedTxId || '',
+      presented: offendingTx || '',
       official: matchedReceipt.mpesaReference || matchedReceipt.transactionId,
     });
   }
@@ -649,10 +701,12 @@ export function verifyDigitalReceiptAuthenticity(params: {
   const checks: ReceiptVerificationResult['checks'] = [
     {
       label: 'Official Receipt Record Exists',
-      passed: true,
-      detail: `${matchedReceipt.receiptNumber} issued to ${matchedReceipt.memberName}${
-        matchedReceipt.memberCode ? ` (${matchedReceipt.memberCode})` : ''
-      } on ${matchedReceipt.receiptDate}.`,
+      passed: !receiptNumberMismatch,
+      detail: receiptNumberMismatch
+        ? `Document receipt number "${overrideReceiptNo}" conflicts with QR/official receipt "${matchedReceipt.receiptNumber}".`
+        : `${matchedReceipt.receiptNumber} issued to ${matchedReceipt.memberName}${
+            matchedReceipt.memberCode ? ` (${matchedReceipt.memberCode})` : ''
+          } on ${matchedReceipt.receiptDate}.`,
     },
     {
       label: 'Receipt Status Active (Not Revoked or Reversed)',
@@ -684,9 +738,19 @@ export function verifyDigitalReceiptAuthenticity(params: {
     {
       label: 'Member, Category, Amount & M-Pesa Match',
       passed:
-        amountMatchOk && txMatchOk && memberNameMatchOk && memberCodeMatchOk && categoryMatchOk,
+        !receiptNumberMismatch &&
+        amountMatchOk &&
+        txMatchOk &&
+        memberNameMatchOk &&
+        memberCodeMatchOk &&
+        categoryMatchOk,
       detail:
-        amountMatchOk && txMatchOk && memberNameMatchOk && memberCodeMatchOk && categoryMatchOk
+        !receiptNumberMismatch &&
+        amountMatchOk &&
+        txMatchOk &&
+        memberNameMatchOk &&
+        memberCodeMatchOk &&
+        categoryMatchOk
           ? `KES ${matchedReceipt.amountKes} · ${matchedReceipt.category} · ${
               matchedReceipt.mpesaReference || matchedReceipt.transactionId
             } verified.`
@@ -697,6 +761,7 @@ export function verifyDigitalReceiptAuthenticity(params: {
   ];
 
   if (
+    receiptNumberMismatch ||
     !signatureWellFormedOk ||
     !storedHashOk ||
     !sealMatchOk ||
@@ -709,8 +774,8 @@ export function verifyDigitalReceiptAuthenticity(params: {
   ) {
     return {
       verdict: 'tampered',
-      headline: 'FORGED OR TAMPERED RECEIPT DETECTED',
-      summary: `Receipt ${matchedReceipt.receiptNumber} exists in records, but presented fields or cryptographic seal do NOT match the authoritative ledger. Treat as altered/forged.`,
+      headline: 'INVALID RECEIPT — FORGED OR ALTERED RECEIPT',
+      summary: `Invalid receipt: Receipt ${matchedReceipt.receiptNumber} exists in records, but presented document/QR fields or cryptographic seal do NOT match the authoritative ledger.`,
       matchedReceipt,
       matchedTransaction,
       matchedContribution,
@@ -726,13 +791,13 @@ export function verifyDigitalReceiptAuthenticity(params: {
       headline:
         matchedReceipt.status === 'revoked'
           ? 'REVOKED RECEIPT — NO LONGER VALID'
-          : 'VOIDED / REVERSED RECEIPT',
+          : 'VOIDED / REVERSED RECEIPT — NOT VALID',
       summary:
         matchedReceipt.status === 'revoked'
-          ? `Receipt ${matchedReceipt.receiptNumber} was officially revoked (${
+          ? `Receipt is not valid: ${matchedReceipt.receiptNumber} was officially revoked (${
               matchedReceipt.revocationReason || 'by Treasurer/Chairperson'
             }). It is no longer valid proof of payment.`
-          : `Receipt ${matchedReceipt.receiptNumber} is VOIDED or its underlying payment was reversed. It is no longer valid proof of payment.`,
+          : `Receipt is not valid: ${matchedReceipt.receiptNumber} is VOIDED or its underlying payment was reversed. It is no longer valid proof of payment.`,
       matchedReceipt,
       matchedTransaction,
       matchedContribution,

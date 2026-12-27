@@ -1,4 +1,5 @@
-import { useState, type ChangeEvent } from 'react';
+import { useEffect, useState, type ChangeEvent } from 'react';
+import { doc, getDoc } from 'firebase/firestore';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -22,6 +23,7 @@ import type {
   MinutesRecord,
   UserAccount,
 } from '../../types/portal';
+import { db } from '../../lib/firebase';
 import {
   generateConnectSavaMinutesApi,
   notifySecretaryConnectMinutesReady,
@@ -29,9 +31,10 @@ import {
 } from '../../lib/connectService';
 import {
   deriveAttendanceRosterForDate,
+  extractMeetingInsightsFromTranscript,
   generateNextMeetingCode,
 } from '../../lib/minutesGenerator';
-import { getApproved2027MeetingByDate } from '../../lib/fortnightly2027Calendar';
+import { resolveConnectDayAgenda } from '../../lib/fortnightly2027Calendar';
 
 interface ConnectSavaMinutesModalProps {
   meeting: ConnectMeetingRecord;
@@ -72,14 +75,112 @@ export function ConnectSavaMinutesModal({
   const [error, setError] = useState('');
   const [copiedMsg, setCopiedMsg] = useState('');
   const [modelUsed, setModelUsed] = useState('');
+  const [fallbackReason, setFallbackReason] = useState('');
+  const [preloadedNotice, setPreloadedNotice] = useState('');
   const [draft, setDraft] = useState<ConnectSavaMinutesDraft | null>(null);
 
   // Secretary editable fields after SAVA generation
+  const [openingPrayerBy, setOpeningPrayerBy] = useState('');
+  const [closingPrayerBy, setClosingPrayerBy] = useState('');
+  const [memberActivitiesText, setMemberActivitiesText] = useState('');
   const [meetingSummary, setMeetingSummary] = useState('');
   const [confirmedDecisions, setConfirmedDecisions] = useState('');
   const [suggestedActions, setSuggestedActions] = useState('');
   const [aobAndClosing, setAobAndClosing] = useState('');
   const [formattedMinutesText, setFormattedMinutesText] = useState('');
+
+  useEffect(() => {
+    let cancelled = false;
+    const loadExistingDraft = async () => {
+      const matchingMinute =
+        (meeting.linkedMinutesId
+          ? existingMinutes.find((m) => m.id === meeting.linkedMinutesId)
+          : undefined) ||
+        existingMinutes.find(
+          (m) => m.meetingDate === meeting.scheduledDate && m.status === 'draft'
+        );
+
+      type StoredTranscriptShape = {
+        transcriptText?: string;
+        generatedMinutesDraft?: string;
+        savaModelUsed?: string;
+        source?: 'secretary_upload' | 'browser_captions' | 'post_meeting_notes';
+      };
+      let storedTranscript: StoredTranscriptShape | null = null;
+      try {
+        const snap = await getDoc(doc(db, 'connectTranscripts', meeting.meetingId));
+        if (snap.exists()) {
+          storedTranscript = snap.data() as StoredTranscriptShape;
+        }
+      } catch {
+        // Ignore if member has no transcript permission or offline
+      }
+
+      if (cancelled) return;
+
+      if (!initialTranscript.trim() && storedTranscript?.transcriptText) {
+        setTranscriptText(storedTranscript.transcriptText);
+        if (storedTranscript.source) setSource(storedTranscript.source);
+      }
+
+      const preloadedFormatted =
+        matchingMinute?.formattedDocument?.trim() ||
+        storedTranscript?.generatedMinutesDraft?.trim() ||
+        '';
+      if (!preloadedFormatted) return;
+
+      const resolvedModel = storedTranscript?.savaModelUsed || 'sava_auto_draft';
+      setModelUsed(resolvedModel);
+      if (resolvedModel === 'sava_deterministic_fallback') {
+        setFallbackReason('Built with deterministic local minutes parser.');
+      }
+      setPreloadedNotice(
+        matchingMinute
+          ? `Loaded SAVA draft minutes (${matchingMinute.meetingNumber} · ${getMinutesLabelText(matchingMinute.status)}). Review/edit or send directly to Chairperson.`
+          : 'Loaded previously captured SAVA draft for review or submission.'
+      );
+      setOpeningPrayerBy(matchingMinute?.openingPrayerBy || '');
+      setClosingPrayerBy(matchingMinute?.closingPrayerBy || '');
+      setMeetingSummary(matchingMinute?.discussionNotes || preloadedFormatted);
+      setConfirmedDecisions(matchingMinute?.resolutions || '');
+      setSuggestedActions('');
+      setAobAndClosing(matchingMinute?.aob || '');
+      setFormattedMinutesText(preloadedFormatted);
+      const parsedAttendeesCount = matchingMinute?.attendeesList
+        ? matchingMinute.attendeesList
+            .split(/[,;\n]/)
+            .map((n) => n.trim())
+            .filter((n) => n && !/^none/i.test(n)).length
+        : 0;
+      setDraft({
+        meetingCode: matchingMinute?.meetingNumber || 'PENDING',
+        meetingSummary: matchingMinute?.discussionNotes || preloadedFormatted,
+        agendaItemsCovered: matchingMinute?.agendaItems || meeting.agenda || '',
+        confirmedDecisions: matchingMinute?.resolutions || '',
+        suggestedActions: '',
+        aobAndClosing: matchingMinute?.aob || '',
+        openingPrayerBy: matchingMinute?.openingPrayerBy || '',
+        closingPrayerBy: matchingMinute?.closingPrayerBy || '',
+        memberActivities: [],
+        verifiedAttendeesCount: parsedAttendeesCount,
+        formattedMinutesText: preloadedFormatted,
+      });
+    };
+
+    const getMinutesLabelText = (st: MinutesRecord['status']) =>
+      st === 'draft'
+        ? 'Draft'
+        : st === 'submitted'
+          ? 'Submitted'
+          : st === 'approved'
+            ? 'Approved'
+            : st;
+
+    void loadExistingDraft();
+    return () => {
+      cancelled = true;
+    };
+  }, [existingMinutes, initialTranscript, meeting.agenda, meeting.linkedMinutesId, meeting.meetingId, meeting.scheduledDate]);
 
   const meetingConsents = consents.filter((c) => c.meetingId === meeting.meetingId);
   const grantedAiCount = meetingConsents.filter(
@@ -147,13 +248,12 @@ export function ConnectSavaMinutesModal({
     .filter(Boolean)
     .join(' | ') || 'None (All approved members attended)';
 
-  const resolvedDayAgenda =
-    (meeting.agenda && !/^none(\s+specified)?$/i.test(meeting.agenda.trim())
-      ? meeting.agenda.trim()
-      : '') ||
-    existingMeetings.find((m) => m.date === meeting.scheduledDate)?.agenda?.trim() ||
-    getApproved2027MeetingByDate(meeting.scheduledDate)?.defaultAgenda ||
-    '';
+  const resolvedDayAgendaInfo = resolveConnectDayAgenda({
+    scheduledDate: meeting.scheduledDate,
+    connectAgenda: meeting.agenda,
+    governanceMeetings: existingMeetings,
+  });
+  const resolvedDayAgenda = resolvedDayAgendaInfo.agendaText;
 
   const handleUploadTranscriptFile = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -197,7 +297,19 @@ export function ConnectSavaMinutesModal({
         aiConsentConfirmed: aiConsentConfirmed || grantedAiCount > 0,
       });
       setModelUsed(result.model);
+      setFallbackReason(result.fallbackUsed ? result.fallbackReason || 'Local structured fallback used.' : '');
       setDraft(result.draft);
+      const localInsights = extractMeetingInsightsFromTranscript(
+        transcriptText,
+        approvedMembers
+      );
+      setOpeningPrayerBy(result.draft.openingPrayerBy || localInsights.openingPrayerBy || '');
+      setClosingPrayerBy(result.draft.closingPrayerBy || localInsights.closingPrayerBy || '');
+      const resolvedActivities =
+        result.draft.memberActivities && result.draft.memberActivities.length > 0
+          ? result.draft.memberActivities
+          : localInsights.memberActivities;
+      setMemberActivitiesText(resolvedActivities.join('\n'));
       setMeetingSummary(result.draft.meetingSummary);
       setConfirmedDecisions(result.draft.confirmedDecisions);
       setSuggestedActions(result.draft.suggestedActions);
@@ -229,6 +341,10 @@ export function ConnectSavaMinutesModal({
       const effectiveMeeting = resolvedDayAgenda
         ? { ...meeting, agenda: resolvedDayAgenda }
         : meeting;
+      const parsedMemberActivities = memberActivitiesText
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
       const minutesId = await saveConnectTranscriptAndMinutesDraft({
         meeting: effectiveMeeting,
         user: currentUser,
@@ -240,6 +356,9 @@ export function ConnectSavaMinutesModal({
         confirmedDecisions,
         suggestedActions,
         aobAndClosing,
+        openingPrayerBy: openingPrayerBy.trim() || undefined,
+        closingPrayerBy: closingPrayerBy.trim() || undefined,
+        memberActivities: parsedMemberActivities.length > 0 ? parsedMemberActivities : undefined,
         presentMemberNames: presentNames.length > 0 ? presentNames : [currentUser.displayName],
         presentMemberUids: presentUids.length > 0 ? presentUids : [currentUser.uid],
         submitForChairpersonApproval: submitToChairperson,
@@ -352,10 +471,18 @@ export function ConnectSavaMinutesModal({
             <div className="rounded-xl border border-[#DCE5DC] dark:border-[#2A3D30] p-3.5 bg-[#FAFAF8] dark:bg-[#132018] space-y-1">
               <div className="font-semibold text-[#0E6B38] dark:text-[#6EE7A0]">
                 Day&apos;s Scheduled Agenda Loaded for SAVA ({meeting.scheduledDate})
+                {resolvedDayAgendaInfo.sourceLabel ? ` · ${resolvedDayAgendaInfo.sourceLabel}` : ''}
               </div>
               <pre className="whitespace-pre-wrap font-sans text-[11px] text-[#4B5E52] dark:text-[#9DB0A2] leading-relaxed">
                 {resolvedDayAgenda}
               </pre>
+            </div>
+          )}
+
+          {preloadedNotice && (
+            <div className="rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 p-3 text-[#0E6B38] dark:text-[#6EE7A0] font-semibold flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <span>{preloadedNotice}</span>
             </div>
           )}
 
@@ -436,11 +563,61 @@ export function ConnectSavaMinutesModal({
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 font-semibold text-[#0E6B38] dark:text-[#6EE7A0]">
                   <CheckCircle2 className="w-4 h-4" />
-                  <span>SAVA Draft Ready for Secretary Review ({modelUsed})</span>
+                  <span>
+                    {fallbackReason
+                      ? 'SAVA Draft Ready (Local Structured Fallback)'
+                      : `SAVA Draft Ready for Secretary Review (${modelUsed})`}
+                  </span>
                 </div>
                 <span className="text-[11px] text-[#4B5E52] dark:text-[#9DB0A2]">
                   Review &amp; edit before saving or sending to Chairperson
                 </span>
+              </div>
+
+              {fallbackReason && (
+                <div className="rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/30 px-3.5 py-2.5 text-[11px] text-amber-900 dark:text-amber-200">
+                  <strong>Built without Gemini AI:</strong> {fallbackReason} Attendance, meeting code, prayers, and detected decisions/actions were assembled locally — please review wording before submitting.
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <label className="font-semibold text-[#14231B] dark:text-[#EAF2EC]">
+                    Opening Prayer Led By
+                  </label>
+                  <input
+                    type="text"
+                    value={openingPrayerBy}
+                    onChange={(e) => setOpeningPrayerBy(e.target.value)}
+                    placeholder="Not recorded in transcript (enter member name)"
+                    className="w-full rounded-xl border border-[#DCE5DC] dark:border-[#2A3D30] bg-[#FAFAF8] dark:bg-[#132018] px-3 py-2 text-[#14231B] dark:text-[#EAF2EC]"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="font-semibold text-[#14231B] dark:text-[#EAF2EC]">
+                    Closing Prayer Led By
+                  </label>
+                  <input
+                    type="text"
+                    value={closingPrayerBy}
+                    onChange={(e) => setClosingPrayerBy(e.target.value)}
+                    placeholder="Not recorded in transcript (enter member name)"
+                    className="w-full rounded-xl border border-[#DCE5DC] dark:border-[#2A3D30] bg-[#FAFAF8] dark:bg-[#132018] px-3 py-2 text-[#14231B] dark:text-[#EAF2EC]"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-semibold text-[#14231B] dark:text-[#EAF2EC]">
+                  Detected Member Activities &amp; Contributions (One per line)
+                </label>
+                <textarea
+                  rows={3}
+                  value={memberActivitiesText}
+                  onChange={(e) => setMemberActivitiesText(e.target.value)}
+                  placeholder="Member speaking turns, proposals, motions, and follow-ups extracted from the transcript & room chat..."
+                  className="w-full rounded-xl border border-[#DCE5DC] dark:border-[#2A3D30] bg-[#FAFAF8] dark:bg-[#132018] p-2.5 text-[#14231B] dark:text-[#EAF2EC]"
+                />
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -492,6 +669,10 @@ export function ConnectSavaMinutesModal({
                 />
               </div>
 
+              <div className="rounded-xl border border-[#DCE5DC] dark:border-[#2A3D30] bg-[#FAFAF8] dark:bg-[#132018] px-3.5 py-2.5 text-[11px] text-[#4B5E52] dark:text-[#9DB0A2]">
+                <strong>Approval Workflow:</strong> Submit to Chairperson for approval → once approved, the Secretary is notified with a ready-to-share WhatsApp link &amp; PDF export, and the approved minutes become binding policy memory inside SAVA.
+              </div>
+
               <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2">
                 <button
                   type="button"
@@ -521,7 +702,7 @@ export function ConnectSavaMinutesModal({
                     className="inline-flex items-center gap-1.5 px-4 py-2.5 min-h-[42px] rounded-xl bg-[#0E6B38] hover:bg-[#0B572D] text-white font-semibold cursor-pointer"
                   >
                     <Send className="w-4 h-4" />
-                    {saving ? 'Saving...' : 'Submit to Chairperson for Approval'}
+                    {saving ? 'Sending to Chairperson...' : 'Send Directly to Chairperson for Approval'}
                   </button>
                 </div>
               </div>

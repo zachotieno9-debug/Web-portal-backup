@@ -17,6 +17,7 @@ import type { DigitalReceipt } from '../types/portal';
 import {
   parseReceiptVerificationInput,
   verifyReceiptOfflineQrPreview,
+  type ParsedReceiptVerificationQuery,
   type ReceiptVerificationResult,
 } from '../lib/receiptSecurity';
 
@@ -43,11 +44,55 @@ export function PublicReceiptVerificationView({ onBackToPortal }: PublicReceiptV
     }
   }, []);
 
-  const executeVerify = async (token: string, fullUrlQuery?: string) => {
+  const executeVerify = async (
+    token: string,
+    fullUrlQuery?: string,
+    claimedOverrides?: Partial<ParsedReceiptVerificationQuery>
+  ) => {
     const clean = (token || '').trim();
     if (!clean) return;
     setLoading(true);
     const parsed = parseReceiptVerificationInput(fullUrlQuery || clean);
+    const effectiveReceipt = (
+      parsed.receiptNumber ||
+      claimedOverrides?.receiptNumber ||
+      ''
+    )
+      .trim()
+      .toUpperCase();
+
+    if (
+      parsed.receiptNumber &&
+      claimedOverrides?.receiptNumber &&
+      parsed.receiptNumber.trim().toUpperCase() !==
+        claimedOverrides.receiptNumber.trim().toUpperCase()
+    ) {
+      setResult({
+        verdict: 'tampered',
+        headline: 'INVALID RECEIPT — FORGED OR ALTERED RECEIPT',
+        summary: `Invalid receipt: Document receipt number (${claimedOverrides.receiptNumber}) conflicts with embedded QR receipt number (${parsed.receiptNumber}).`,
+        matchedReceipt: null,
+        matchedTransaction: null,
+        matchedContribution: null,
+        expectedShortSeal: parsed.claimedSeal || '',
+        checks: [
+          {
+            label: 'Document vs QR Receipt Number Consistency',
+            passed: false,
+            detail: `Document claims ${claimedOverrides.receiptNumber}, QR claims ${parsed.receiptNumber}.`,
+          },
+        ],
+        fieldMismatches: [
+          {
+            field: 'Receipt Number (Document vs QR)',
+            presented: claimedOverrides.receiptNumber,
+            official: parsed.receiptNumber,
+          },
+        ],
+      });
+      setLoading(false);
+      return;
+    }
 
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       setResult(verifyReceiptOfflineQrPreview(fullUrlQuery || clean));
@@ -57,14 +102,19 @@ export function PublicReceiptVerificationView({ onBackToPortal }: PublicReceiptV
 
     try {
       const search = new URLSearchParams({
-        receipt: parsed.receiptNumber,
+        receipt: effectiveReceipt,
       });
       if (parsed.claimedSeal) search.set('seal', parsed.claimedSeal);
-      if (parsed.claimedAmountKes !== undefined) search.set('amt', String(parsed.claimedAmountKes));
-      if (parsed.claimedTxId) search.set('tx', parsed.claimedTxId);
-      if (parsed.claimedMemberName) search.set('member', parsed.claimedMemberName);
-      if (parsed.claimedMemberCode) search.set('mid', parsed.claimedMemberCode);
-      if (parsed.claimedCategory) search.set('cat', parsed.claimedCategory);
+      const amt = claimedOverrides?.claimedAmountKes ?? parsed.claimedAmountKes;
+      const tx = claimedOverrides?.claimedTxId ?? parsed.claimedTxId;
+      const member = claimedOverrides?.claimedMemberName ?? parsed.claimedMemberName;
+      const mid = claimedOverrides?.claimedMemberCode ?? parsed.claimedMemberCode;
+      const cat = claimedOverrides?.claimedCategory ?? parsed.claimedCategory;
+      if (amt !== undefined) search.set('amt', String(amt));
+      if (tx) search.set('tx', tx);
+      if (member) search.set('member', member);
+      if (mid) search.set('mid', mid);
+      if (cat) search.set('cat', cat);
 
       // Attach Firebase Auth ID token if user is already signed into the portal so verified lookup
       // can also query Firestore seamlessly
@@ -129,10 +179,10 @@ export function PublicReceiptVerificationView({ onBackToPortal }: PublicReceiptV
         const errJson = await res.json().catch(() => null);
         setResult({
           verdict: 'not_found',
-          headline: errJson?.headline || 'NOT FOUND IN OFFICIAL LEDGER',
+          headline: errJson?.headline || 'INVALID RECEIPT — RECEIPT IS NOT VALID',
           summary:
             errJson?.summary ||
-            `Receipt "${parsed.receiptNumber}" was not found in the official Success Allies registry.`,
+            `Invalid receipt: Receipt "${effectiveReceipt}" was not found in the official Success Allies registry.`,
           matchedReceipt: null,
           matchedTransaction: null,
           matchedContribution: null,
@@ -152,9 +202,11 @@ export function PublicReceiptVerificationView({ onBackToPortal }: PublicReceiptV
 
   return (
     <div className="min-h-screen bg-[#FAFAF8] dark:bg-[#0F1A13] text-[#14231B] dark:text-[#EAF2EC] flex flex-col justify-between font-sans">
-      <header className="bg-[#0E6B38] text-white px-6 py-4 shadow-sm flex items-center justify-between">
+      <header className="bg-[#0E6B38] border-b-4 border-[#C88A14] text-white px-6 py-4 shadow-sm flex items-center justify-between">
         <div className="flex items-center gap-3">
-          <BrandLogo size="md" />
+          <div className="rounded-full border-2 border-[#E5B842] p-0.5 bg-[#0E6B38] shrink-0">
+            <BrandLogo size="md" />
+          </div>
           <div>
             <h1 className="font-display font-black text-lg sm:text-xl tracking-wide uppercase">
               SUCCESS ALLIES
@@ -359,9 +411,9 @@ export function PublicReceiptVerificationView({ onBackToPortal }: PublicReceiptV
       <QrCodeScannerModal
         open={scannerOpen}
         onClose={() => setScannerOpen(false)}
-        onDetected={(payload) => {
+        onDetected={(payload, overrides) => {
           setQueryInput(payload);
-          void executeVerify(payload);
+          void executeVerify(payload, undefined, overrides);
         }}
       />
     </div>

@@ -10,7 +10,8 @@ export interface Approved2027MeetingSlot {
   title: string;
   phaseLabel: string;
   notificationEatTime: string; // 08:10 AM EAT (automated agenda + link + Allies Dispatch SMS)
-  secondNoticeEatTime: string; // 09:00 PM EAT (final meeting link + agenda reminder)
+  midNoticeEatTime: string; // 08:30 PM EAT (evening reminder with same agenda + link)
+  secondNoticeEatTime: string; // 09:00 PM EAT (final meeting link + agenda reminder; link activates)
   startEatTime: string; // 21:10 EAT (9:10 PM EAT official meeting start)
   checkInOpenEatTime: string; // 19:00 EAT
   cutoffEatTime: string; // 21:15 EAT
@@ -594,6 +595,7 @@ export function generate2027ApprovedSchedule(): Approved2027MeetingSlot[] {
       title: topic.title,
       phaseLabel: topic.phaseLabel,
       notificationEatTime: '08:10 AM EAT',
+      midNoticeEatTime: '08:30 PM EAT',
       secondNoticeEatTime: '09:00 PM EAT',
       startEatTime: '21:10 EAT',
       checkInOpenEatTime: '19:00 EAT',
@@ -668,6 +670,206 @@ export function getNextApproved2027Meeting(fromIsoDate: string): Approved2027Mee
   return APPROVED_2027_MEETINGS.find((m) => m.date >= normalized) || null;
 }
 
+export interface ResolvedConnectDayAgenda {
+  agendaText: string;
+  sourceLabel: string;
+  roadmapSlot: Approved2027MeetingSlot | null;
+}
+
+export function resolveConnectDayAgenda(params: {
+  scheduledDate?: string;
+  connectAgenda?: string;
+  governanceMeetings?: Array<Pick<MeetingRecord, 'date' | 'agenda' | 'title'>>;
+}): ResolvedConnectDayAgenda {
+  const normalizedDate = (params.scheduledDate || '').slice(0, 10);
+  const roadmapSlot = normalizedDate ? getApproved2027MeetingByDate(normalizedDate) : null;
+  const isGenericEmpty = (txt: string) => !txt || /^none(\s+specified)?$/i.test(txt.trim());
+
+  const cleanConnect = (params.connectAgenda || '').trim();
+  if (!isGenericEmpty(cleanConnect)) {
+    return {
+      agendaText: cleanConnect,
+      sourceLabel: 'Scheduled Connect Room Agenda',
+      roadmapSlot,
+    };
+  }
+
+  const matchingGov = (params.governanceMeetings || []).find(
+    (m) => (m.date || '').slice(0, 10) === normalizedDate && !isGenericEmpty(m.agenda || '')
+  );
+  if (matchingGov?.agenda) {
+    return {
+      agendaText: matchingGov.agenda.trim(),
+      sourceLabel: 'Secretary Scheduled Meeting Agenda',
+      roadmapSlot,
+    };
+  }
+
+  if (roadmapSlot) {
+    return {
+      agendaText: roadmapSlot.defaultAgenda,
+      sourceLabel: `Stored 2027–2028 Agenda (${roadmapSlot.meetingNumber})`,
+      roadmapSlot,
+    };
+  }
+
+  return {
+    agendaText: '',
+    sourceLabel: '',
+    roadmapSlot: null,
+  };
+}
+
+export interface UpcomingAgendaCatalogItem {
+  key: string;
+  source: 'connect_room' | 'governance_meeting' | 'stored_2027_roadmap';
+  sourceLabel: string;
+  meetingNumber: string;
+  date: string;
+  startTimeEat: string;
+  title: string;
+  phaseLabel: string;
+  agendaText: string;
+  agendaPoints: string[];
+  expectedDecisionOutput: string;
+  isRecommendedAddition?: boolean;
+  isYearEndSpecial?: boolean;
+}
+
+export function buildUpcomingAgendasCatalog(params: {
+  fromDateIso: string;
+  searchQuery?: string;
+  sourceFilter?: 'all' | 'scheduled' | 'roadmap';
+  connectMeetings?: Array<{
+    meetingId: string;
+    title: string;
+    scheduledDate: string;
+    startTime: string;
+    agenda?: string;
+    status: string;
+  }>;
+  governanceMeetings?: Array<
+    Pick<MeetingRecord, 'id' | 'meetingNumber' | 'title' | 'date' | 'time' | 'agenda' | 'status'>
+  >;
+}): UpcomingAgendaCatalogItem[] {
+  const fromDate = (params.fromDateIso || '').slice(0, 10);
+  const filterMode = params.sourceFilter || 'all';
+  const items: UpcomingAgendaCatalogItem[] = [];
+  const seenKeys = new Set<string>();
+
+  if (filterMode === 'all' || filterMode === 'scheduled') {
+    for (const cm of params.connectMeetings || []) {
+      const date = (cm.scheduledDate || '').slice(0, 10);
+      if (cm.status === 'ended' || cm.status === 'expired' || cm.status === 'cancelled') continue;
+      if (fromDate && date && date < fromDate) continue;
+      const roadmapMatch = getApproved2027MeetingByDate(date);
+      const agendaText =
+        cm.agenda && !/^none(\s+specified)?$/i.test(cm.agenda.trim())
+          ? cm.agenda.trim()
+          : roadmapMatch?.defaultAgenda || cm.title;
+      const k = `connect_${cm.meetingId}`;
+      seenKeys.add(k);
+      items.push({
+        key: k,
+        source: 'connect_room',
+        sourceLabel: 'Upcoming Connect Room',
+        meetingNumber: roadmapMatch?.meetingNumber || 'CONNECT',
+        date,
+        startTimeEat: cm.startTime ? `${cm.startTime.replace(/\s*EAT$/i, '')} EAT` : '21:10 EAT',
+        title: cm.title,
+        phaseLabel: roadmapMatch?.phaseLabel || 'Scheduled Connect Session',
+        agendaText,
+        agendaPoints: roadmapMatch?.agendaPoints || [],
+        expectedDecisionOutput: roadmapMatch?.expectedDecisionOutput || '',
+      });
+    }
+
+    for (const gm of params.governanceMeetings || []) {
+      const date = (gm.date || '').slice(0, 10);
+      if (gm.status === 'completed' || gm.status === 'archived') continue;
+      if (fromDate && date && date < fromDate) continue;
+      const roadmapMatch = getApproved2027MeetingByDate(date);
+      const agendaText =
+        gm.agenda && !/^none(\s+specified)?$/i.test(gm.agenda.trim())
+          ? gm.agenda.trim()
+          : roadmapMatch?.defaultAgenda || gm.title;
+      const k = `gov_${gm.id || `${gm.meetingNumber}_${date}`}`;
+      if (seenKeys.has(k)) continue;
+      seenKeys.add(k);
+      items.push({
+        key: k,
+        source: 'governance_meeting',
+        sourceLabel: 'Secretary Scheduled Meeting',
+        meetingNumber: gm.meetingNumber || roadmapMatch?.meetingNumber || 'MTG',
+        date,
+        startTimeEat: gm.time || '21:10 EAT',
+        title: gm.title,
+        phaseLabel: roadmapMatch?.phaseLabel || 'Scheduled Governance Sitting',
+        agendaText,
+        agendaPoints: roadmapMatch?.agendaPoints || [],
+        expectedDecisionOutput: roadmapMatch?.expectedDecisionOutput || '',
+      });
+    }
+  }
+
+  if (filterMode === 'all' || filterMode === 'roadmap') {
+    for (const slot of APPROVED_2027_MEETINGS) {
+      if (fromDate && slot.date < fromDate && !params.searchQuery?.trim()) {
+        // Show all future roadmap agendas (including 2027-01-04 onward) when browsing from today
+        continue;
+      }
+      const k = `roadmap_${slot.meetingNumber}_${slot.date}`;
+      seenKeys.add(k);
+      items.push({
+        key: k,
+        source: 'stored_2027_roadmap',
+        sourceLabel: 'Stored 2027–2028 Agenda',
+        meetingNumber: slot.meetingNumber,
+        date: slot.date,
+        startTimeEat: slot.startEatTime,
+        title: slot.title,
+        phaseLabel: slot.phaseLabel,
+        agendaText: slot.defaultAgenda,
+        agendaPoints: [...slot.agendaPoints],
+        expectedDecisionOutput: slot.expectedDecisionOutput,
+        isRecommendedAddition: slot.isRecommendedAddition,
+        isYearEndSpecial: slot.isYearEndSpecial,
+      });
+    }
+  }
+
+  const q = (params.searchQuery || '').trim().toLowerCase();
+  const filtered = q
+    ? items.filter((item) => {
+        const haystack = [
+          item.meetingNumber,
+          item.date,
+          item.title,
+          item.phaseLabel,
+          item.sourceLabel,
+          item.agendaText,
+          item.expectedDecisionOutput,
+          ...item.agendaPoints,
+        ]
+          .join(' ')
+          .toLowerCase();
+        return haystack.includes(q);
+      })
+    : items;
+
+  filtered.sort((a, b) => {
+    const d = (a.date || '').localeCompare(b.date || '');
+    if (d !== 0) return d;
+    if (a.source !== b.source) {
+      const rank = { connect_room: 0, governance_meeting: 1, stored_2027_roadmap: 2 };
+      return rank[a.source] - rank[b.source];
+    }
+    return a.meetingNumber.localeCompare(b.meetingNumber);
+  });
+
+  return filtered;
+}
+
 export function build2027FortnightlyMeetingsIcs(params: {
   portalUrl?: string;
   defaultMeetLink?: string;
@@ -689,12 +891,12 @@ export function build2027FortnightlyMeetingsIcs(params: {
     'DTEND:20270104T191000Z',
     'RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO;UNTIL=20280327T235959Z',
     'SUMMARY:Success Allies Fortnightly Meeting (9:10 PM EAT)',
-    `DESCRIPTION:Success Allies Fortnightly Monday Meeting every 14 days from 4 Jan 2027 through 27 Mar 2028 (33 sequenced agendas) at 9:10 PM EAT. 8:10 AM EAT agenda & link notice + SMS, 7:00 PM EAT check-in, 9:00 PM EAT final link & agenda drop. Connect/Meet: ${meet} · Portal: ${portal}`,
+    `DESCRIPTION:Success Allies Fortnightly Monday Meeting every 14 days from 4 Jan 2027 through 27 Mar 2028 (33 sequenced agendas) at 9:10 PM EAT. 8:10 AM EAT agenda & link notice + SMS, 8:30 PM EAT evening reminder, 9:00 PM EAT link activation & final call. Connect/Meet: ${meet} · Portal: ${portal}`,
     `URL:${portal}`,
     // 8:10 AM EAT morning agenda & link notice (13 hours before 9:10 PM EAT)
     'BEGIN:VALARM',
     'ACTION:DISPLAY',
-    'DESCRIPTION:8:10 AM EAT: Success Allies fortnightly meeting tonight at 9:10 PM EAT. Review uploaded agenda & meeting link on Portal/AllyMember.',
+    'DESCRIPTION:8:10 AM EAT: Success Allies fortnightly meeting tonight at 9:10 PM EAT. Review uploaded agenda & meeting link (activates 9:00 PM EAT) on Portal/AllyMember.',
     'TRIGGER:-PT13H',
     'END:VALARM',
     // 7:00 PM EAT check-in alarm (130 minutes before 9:10 PM EAT)
@@ -703,10 +905,16 @@ export function build2027FortnightlyMeetingsIcs(params: {
     'DESCRIPTION:7:00 PM EAT: Attendance check-in is now open for tonight 9:10 PM EAT meeting.',
     'TRIGGER:-PT130M',
     'END:VALARM',
-    // 9:00 PM EAT final reminder & link drop (10 minutes before 9:10 PM EAT start)
+    // 8:30 PM EAT evening agenda & link reminder (40 minutes before 9:10 PM EAT)
     'BEGIN:VALARM',
     'ACTION:DISPLAY',
-    'DESCRIPTION:9:00 PM EAT: Meeting starts in 10 minutes (9:10 PM EAT). Open agenda & join link now!',
+    'DESCRIPTION:8:30 PM EAT: Fortnightly meeting starts at 9:10 PM EAT. Review agenda now; link activates at 9:00 PM EAT.',
+    'TRIGGER:-PT40M',
+    'END:VALARM',
+    // 9:00 PM EAT final reminder & link activation (10 minutes before 9:10 PM EAT start)
+    'BEGIN:VALARM',
+    'ACTION:DISPLAY',
+    'DESCRIPTION:9:00 PM EAT: Meeting link is now ACTIVE! Meeting starts in 10 minutes (9:10 PM EAT).',
     'TRIGGER:-PT10M',
     'END:VALARM',
     'END:VEVENT',

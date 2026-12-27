@@ -1141,5 +1141,9 @@ export interface ConnectSavaMinutesDraft {
   resolvedAgenda?: string;
   absentWithApologyCount?: number;
   absentWithoutApologyCount?: number;
+  openingPrayerBy?: string;
+  closingPrayerBy?: string;
+  memberActivities?: string[];
+  meetingCode?: string;
 }
 

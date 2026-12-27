@@ -848,7 +848,13 @@ export function AnnouncementsAndCalendarView({
   );
 }
 
-export function MemberDirectoryView({ directory }: { directory: DirectoryMember[] }) {
+export function MemberDirectoryView({
+  directory,
+  currentUser,
+}: {
+  directory: DirectoryMember[];
+  currentUser?: UserAccount;
+}) {
   const [searchQuery, setSearchQuery] = useState('');
   const [roleFilter, setRoleFilter] = useState<string>('all');
 
@@ -927,7 +933,11 @@ export function MemberDirectoryView({ directory }: { directory: DirectoryMember[
               </div>
               <div className="flex items-center gap-3">
                 <MemberAvatar
-                  src={m.profilePictureUrl}
+                  src={
+                    currentUser && m.uid === currentUser.uid
+                      ? (currentUser.profilePictureUrl ?? m.profilePictureUrl)
+                      : m.profilePictureUrl
+                  }
                   name={m.displayName}
                   size="md"
                 />
@@ -982,6 +992,7 @@ export function ProfileSettingsView({
   const [cameraStarting, setCameraStarting] = useState(false);
   const [cameraError, setCameraError] = useState('');
   const [cameraFacingMode, setCameraFacingMode] = useState<'user' | 'environment'>('user');
+  const [cameraStreamVersion, setCameraStreamVersion] = useState(0);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -1010,6 +1021,16 @@ export function ProfileSettingsView({
   }, []);
 
   useEffect(() => {
+    if (!cameraModalOpen) return;
+    const videoEl = videoRef.current;
+    const stream = mediaStreamRef.current;
+    if (videoEl && stream && videoEl.srcObject !== stream) {
+      videoEl.srcObject = stream;
+      void videoEl.play().catch(() => undefined);
+    }
+  }, [cameraModalOpen, cameraFacingMode, cameraStreamVersion]);
+
+  useEffect(() => {
     void getOwnPrivateProfile(currentUser.uid).then((p) => {
       if (p) {
         setPrivateInfo(p);
@@ -1018,12 +1039,43 @@ export function ProfileSettingsView({
         if (p.mpesaName || currentUser.mpesaName) {
           setMpesaName(p.mpesaName || currentUser.mpesaName || '');
         }
-        if (!photoDirtyRef.current && (p.profilePictureUrl || currentUser.profilePictureUrl)) {
-          setProfilePictureUrl(p.profilePictureUrl || currentUser.profilePictureUrl || '');
+        if (!photoDirtyRef.current) {
+          setProfilePictureUrl(currentUser.profilePictureUrl ?? p.profilePictureUrl ?? '');
         }
       }
     });
   }, [currentUser.mpesaName, currentUser.profilePictureUrl, currentUser.uid]);
+
+  const persistAvatarSelection = async (nextUrl: string, successText: string) => {
+    photoDirtyRef.current = true;
+    setProfilePictureUrl(nextUrl);
+    setErr('');
+    setBusy(true);
+    try {
+      const safeDisplayName =
+        displayName.trim().length >= 2 ? displayName.trim() : currentUser.displayName;
+      await updateOwnProfile({
+        uid: currentUser.uid,
+        displayName: safeDisplayName,
+        mpesaName,
+        profilePictureUrl: nextUrl,
+        phone: phone || privateInfo?.phone || '',
+        nextOfKin: nextOfKin || privateInfo?.nextOfKin || '',
+        email: auth.currentUser?.email || privateInfo?.email || '',
+      });
+      photoDirtyRef.current = false;
+      await onProfileUpdated();
+      setMsg(successText);
+    } catch (error) {
+      setErr(
+        error instanceof Error
+          ? error.message
+          : 'Photo loaded in preview, but could not sync automatically. Tap "Save Permitted Fields" below.'
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const compressCanvasAvatar = (
     drawFn: (ctx: CanvasRenderingContext2D, w: number, h: number) => void,
@@ -1053,6 +1105,8 @@ export function ProfileSettingsView({
   };
 
   const openInPageCamera = async (facing: 'user' | 'environment' = cameraFacingMode) => {
+    // Keep anti-lock grace window active while permission prompts or camera switching happen
+    markExternalAppLaunchWindow(300_000);
     setCameraError('');
     setCameraModalOpen(true);
     setCameraFacingMode(facing);
@@ -1069,13 +1123,23 @@ export function ProfileSettingsView({
     setCameraStarting(true);
     try {
       stopCameraStream();
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: facing } },
-        audio: false,
-      });
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: facing } },
+          audio: false,
+        });
+      } catch {
+        // Fallback when exact/ideal facingMode constraint throws OverconstrainedError
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: true,
+          audio: false,
+        });
+      }
       mediaStreamRef.current = stream;
+      setCameraStreamVersion((v) => v + 1);
       window.setTimeout(() => {
-        if (videoRef.current) {
+        if (videoRef.current && videoRef.current.srcObject !== stream) {
           videoRef.current.srcObject = stream;
           void videoRef.current.play().catch(() => undefined);
         }
@@ -1113,17 +1177,17 @@ export function ProfileSettingsView({
       setCameraError('Unable to capture image frame on this browser.');
       return;
     }
-    photoDirtyRef.current = true;
-    setProfilePictureUrl(compressed);
-    setErr('');
-    setMsg('Photo captured cleanly! Tap "Save Permitted Fields" below to store it to your profile.');
     closeCameraModal();
+    void persistAvatarSelection(
+      compressed,
+      'Live photo captured and synced across your profile, directory, and meetings!'
+    );
   };
 
   const handleOpenGalleryFilePicker = () => {
     setErr('');
-    // Protect session from Android/iOS security auto-lock while user browses Gallery/Photos
-    markExternalAppLaunchWindow(180_000);
+    // Protect session from Android/iOS security auto-lock while user browses Gallery/Files
+    markExternalAppLaunchWindow(300_000);
     fileInputRef.current?.click();
   };
 
@@ -1282,6 +1346,8 @@ export function ProfileSettingsView({
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
+                data-allow-background-picker="true"
+                onPointerDown={() => markExternalAppLaunchWindow(300_000)}
                 onClick={handleOpenGalleryFilePicker}
                 className="cursor-pointer px-3.5 py-2 min-h-[40px] bg-[#0E6B38] hover:bg-[#0B542C] text-white text-xs font-semibold rounded-lg flex items-center gap-2 shadow-sm transition"
               >
@@ -1290,6 +1356,8 @@ export function ProfileSettingsView({
               </button>
               <button
                 type="button"
+                data-allow-background-picker="true"
+                onPointerDown={() => markExternalAppLaunchWindow(300_000)}
                 onClick={() => void openInPageCamera('user')}
                 className="cursor-pointer px-3.5 py-2 min-h-[40px] border border-[#0E6B38] dark:border-[#6EE7A0] text-[#0E6B38] dark:text-[#6EE7A0] hover:bg-[#0E6B38]/10 text-xs font-semibold rounded-lg flex items-center gap-2 transition"
               >
@@ -1300,20 +1368,23 @@ export function ProfileSettingsView({
                 ref={fileInputRef}
                 type="file"
                 accept="image/*"
-                onClick={() => markExternalAppLaunchWindow(180_000)}
+                data-allow-background-picker="true"
+                onClick={() => markExternalAppLaunchWindow(300_000)}
                 onChange={(e) => {
-                  shortenExternalAppLaunchGrace(2_000);
+                  // Keep 30s buffer so Android overlay dismissal or gallery/camera transition never triggers session lock
+                  shortenExternalAppLaunchGrace(30_000);
                   const file = e.target.files?.[0];
                   e.target.value = '';
                   if (!file) return;
-                  if (!file.type.startsWith('image/')) {
+                  const mime = (file.type || '').toLowerCase();
+                  const hasImageExt = /\.(jpe?g|png|webp|gif|bmp|avif|heic|heif)$/i.test(
+                    file.name || ''
+                  );
+                  if (mime && !mime.startsWith('image/') && mime !== 'application/octet-stream' && !hasImageExt) {
                     setErr('Please select a valid image file (JPG, PNG, or WebP).');
                     return;
                   }
-                  const reader = new FileReader();
-                  reader.onload = () => {
-                    const dataUrl = typeof reader.result === 'string' ? reader.result : '';
-                    if (!dataUrl) return;
+                  const decodeFromSrc = (srcUrl: string, revokeAfter?: () => void) => {
                     const img = new Image();
                     img.onload = () => {
                       const compressed = compressCanvasAvatar(
@@ -1323,34 +1394,45 @@ export function ProfileSettingsView({
                         img.width,
                         img.height
                       );
+                      revokeAfter?.();
                       if (!compressed) {
                         setErr('Could not process selected photo on this browser.');
                         return;
                       }
-                      photoDirtyRef.current = true;
-                      setProfilePictureUrl(compressed);
-                      setErr('');
-                      setMsg(
-                        'Photo loaded successfully! Tap "Save Permitted Fields" below to store it.'
+                      void persistAvatarSelection(
+                        compressed,
+                        'Photo uploaded and synced across your profile, directory, and meetings!'
                       );
                     };
                     img.onerror = () => {
-                      setErr('Selected image could not be decoded. Try a JPG or PNG photo.');
+                      revokeAfter?.();
+                      setErr('Selected file is not a supported image. Try a JPG, PNG, or WebP photo.');
                     };
-                    img.src = dataUrl;
+                    img.src = srcUrl;
                   };
-                  reader.readAsDataURL(file);
+                  if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+                    const objectUrl = URL.createObjectURL(file);
+                    decodeFromSrc(objectUrl, () => URL.revokeObjectURL(objectUrl));
+                  } else {
+                    const reader = new FileReader();
+                    reader.onload = () => {
+                      const dataUrl = typeof reader.result === 'string' ? reader.result : '';
+                      if (dataUrl) decodeFromSrc(dataUrl);
+                    };
+                    reader.readAsDataURL(file);
+                  }
                 }}
                 className="hidden"
               />
               {profilePictureUrl && (
                 <button
                   type="button"
-                  onClick={() => {
-                    photoDirtyRef.current = true;
-                    setProfilePictureUrl('');
-                    setMsg('Photo cleared from preview. Tap "Save Permitted Fields" to remove it.');
-                  }}
+                  onClick={() =>
+                    void persistAvatarSelection(
+                      '',
+                      'Profile photo removed across your profile, directory, and meetings.'
+                    )
+                  }
                   className="px-3 py-2 min-h-[40px] border border-red-200 dark:border-red-900 text-red-600 dark:text-red-400 text-xs font-semibold rounded-lg hover:bg-red-50 dark:hover:bg-red-950/30 transition cursor-pointer"
                 >
                   Remove Photo
@@ -1359,7 +1441,7 @@ export function ProfileSettingsView({
             </div>
           </div>
           <p className="text-[11px] text-[#4B5E52] dark:text-[#9DB0A2] mt-1.5">
-            Choose an existing photo from your phone gallery without logging out, or use &ldquo;Take Live Photo&rdquo; right inside the portal. Then tap <strong>Save Permitted Fields</strong> below.
+            Choose an existing photo from your Gallery or Files without logging out, or use &ldquo;Take Live Photo&rdquo; inside the portal. Your new photo syncs across the website automatically.
           </p>
         </div>
         <div>
@@ -1517,6 +1599,8 @@ export function ProfileSettingsView({
                   <p>{cameraError}</p>
                   <button
                     type="button"
+                    data-allow-background-picker="true"
+                    onPointerDown={() => markExternalAppLaunchWindow(300_000)}
                     onClick={() => {
                       closeCameraModal();
                       handleOpenGalleryFilePicker();
@@ -1550,6 +1634,8 @@ export function ProfileSettingsView({
               <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                 <button
                   type="button"
+                  data-allow-background-picker="true"
+                  onPointerDown={() => markExternalAppLaunchWindow(300_000)}
                   onClick={() =>
                     void openInPageCamera(cameraFacingMode === 'user' ? 'environment' : 'user')
                   }
@@ -1569,12 +1655,12 @@ export function ProfileSettingsView({
                   {!cameraError && (
                     <button
                       type="button"
-                      disabled={cameraStarting}
+                      disabled={cameraStarting || busy}
                       onClick={handleCaptureFromInPageCamera}
                       className="inline-flex items-center gap-1.5 px-4 py-2 min-h-[40px] rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
                     >
                       <Camera className="w-3.5 h-3.5" />
-                      Capture Photo
+                      {busy ? 'Saving...' : 'Capture Photo'}
                     </button>
                   )}
                 </div>

@@ -330,6 +330,145 @@ async function fetchReceiptViaFirestoreRest(
   }
 }
 
+async function allocateCounterAndMpesaLockViaFirestoreRest(params: {
+  year: number;
+  officerUid: string;
+  cleanMpesa: string;
+  isExemptDemoRef: boolean;
+  memberUid: string;
+  amountKes: number;
+  idToken: string;
+}): Promise<{ receiptNumber: string; duplicateReceiptNumber?: string } | null> {
+  const docBase = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents`;
+  const authHeaders = {
+    Authorization: `Bearer ${params.idToken}`,
+    'Content-Type': 'application/json',
+  };
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      if (params.cleanMpesa && !params.isExemptDemoRef) {
+        const lockUrl = `${docBase}/mpesaReceiptLocks/${encodeURIComponent(params.cleanMpesa)}`;
+        const lockResp = await fetch(lockUrl, {
+          headers: { Authorization: `Bearer ${params.idToken}` },
+          signal: AbortSignal.timeout(3500),
+        });
+        if (lockResp.ok) {
+          const lockJson = (await lockResp.json()) as {
+            fields?: { receiptNumber?: { stringValue?: string } };
+          };
+          return {
+            receiptNumber: '',
+            duplicateReceiptNumber: lockJson.fields?.receiptNumber?.stringValue || 'EXISTING',
+          };
+        }
+      }
+
+      const counterUrl = `${docBase}/receiptCounters/global`;
+      const counterResp = await fetch(counterUrl, {
+        headers: { Authorization: `Bearer ${params.idToken}` },
+        signal: AbortSignal.timeout(3500),
+      });
+
+      let currentSeq = Math.max(184, receiptCounter);
+      let counterPrecondition: { exists?: boolean; updateTime?: string } = { exists: false };
+
+      if (counterResp.ok) {
+        const cJson = (await counterResp.json()) as {
+          updateTime?: string;
+          fields?: { lastSequence?: { integerValue?: string; doubleValue?: number } };
+        };
+        const persistedSeq = Number(
+          cJson.fields?.lastSequence?.integerValue ?? cJson.fields?.lastSequence?.doubleValue ?? 184
+        );
+        currentSeq = Math.max(184, Number.isFinite(persistedSeq) ? persistedSeq : 184, receiptCounter);
+        if (cJson.updateTime) {
+          counterPrecondition = { updateTime: cJson.updateTime };
+        }
+      } else if (counterResp.status !== 404) {
+        return null;
+      }
+
+      const nextSeq = currentSeq + 1;
+      const nextReceiptNumber = `SA-${params.year}-${String(nextSeq).padStart(6, '0')}`;
+      const docPrefix = `projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents`;
+
+      const writes: Array<Record<string, unknown>> = [
+        {
+          update: {
+            name: `${docPrefix}/receiptCounters/global`,
+            fields: {
+              lastSequence: { integerValue: String(nextSeq) },
+              lastReceiptNumber: { stringValue: nextReceiptNumber },
+              updatedByUid: { stringValue: params.officerUid },
+            },
+          },
+          updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
+          currentDocument: counterPrecondition,
+        },
+      ];
+
+      if (params.cleanMpesa && !params.isExemptDemoRef) {
+        writes.push({
+          update: {
+            name: `${docPrefix}/mpesaReceiptLocks/${params.cleanMpesa}`,
+            fields: {
+              mpesaReference: { stringValue: params.cleanMpesa },
+              receiptNumber: { stringValue: nextReceiptNumber },
+              memberUid: { stringValue: params.memberUid },
+              amountKes: { doubleValue: Math.round(params.amountKes * 100) / 100 },
+              issuedByUid: { stringValue: params.officerUid },
+            },
+          },
+          updateTransforms: [{ fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' }],
+          currentDocument: { exists: false },
+        });
+      }
+
+      const commitResp = await fetch(`${docBase}:commit`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ writes }),
+        signal: AbortSignal.timeout(4000),
+      });
+
+      if (commitResp.ok) {
+        receiptCounter = Math.max(receiptCounter, nextSeq);
+        return { receiptNumber: nextReceiptNumber };
+      }
+
+      if (commitResp.status === 409) {
+        // Re-check M-Pesa lock first in case the conflict was a concurrent duplicate M-Pesa commit
+        if (params.cleanMpesa && !params.isExemptDemoRef) {
+          const recheck = await fetch(
+            `${docBase}/mpesaReceiptLocks/${encodeURIComponent(params.cleanMpesa)}`,
+            {
+              headers: { Authorization: `Bearer ${params.idToken}` },
+              signal: AbortSignal.timeout(2500),
+            }
+          );
+          if (recheck.ok) {
+            const lockJson = (await recheck.json()) as {
+              fields?: { receiptNumber?: { stringValue?: string } };
+            };
+            return {
+              receiptNumber: '',
+              duplicateReceiptNumber: lockJson.fields?.receiptNumber?.stringValue || 'EXISTING',
+            };
+          }
+        }
+        continue;
+      }
+
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
+}
+
 async function authorizeFinanceOfficer(req: Request, res: Response): Promise<{
   uid: string;
   role: string;
@@ -567,11 +706,11 @@ export function verifyBackendReceiptRecord(params: {
   const verdict = isTampered ? 'tampered' : isInactive ? 'voided' : 'authentic';
   const headline =
     verdict === 'tampered'
-      ? 'FORGED OR ALTERED RECEIPT DETECTED'
+      ? 'INVALID RECEIPT — FORGED OR ALTERED RECEIPT'
       : record.status === 'revoked'
         ? 'REVOKED RECEIPT — NO LONGER VALID'
         : verdict === 'voided'
-          ? 'VOIDED / REVERSED RECEIPT'
+          ? 'VOIDED / REVERSED RECEIPT — NOT VALID'
           : 'OFFICIALLY VERIFIED PAYMENT RECEIPT';
 
   const summary =
@@ -765,8 +904,31 @@ export function createReceiptRouter() {
           }
         }
 
-        receiptCounter += 1;
-        receiptNumber = `SA-${year}-${String(receiptCounter).padStart(6, '0')}`;
+        const restAllocated = await allocateCounterAndMpesaLockViaFirestoreRest({
+          year,
+          officerUid: officer.uid,
+          cleanMpesa,
+          isExemptDemoRef,
+          memberUid: String(memberUid).slice(0, 128),
+          amountKes: numAmount,
+          idToken: officer.idToken,
+        });
+
+        if (restAllocated?.duplicateReceiptNumber) {
+          res.status(409).json({
+            error: `DUPLICATE_MPESA_TRANSACTION: Reference ${cleanMpesa} already issued receipt ${restAllocated.duplicateReceiptNumber}.`,
+            existingReceiptNumber: restAllocated.duplicateReceiptNumber,
+          });
+          return;
+        }
+
+        if (restAllocated?.receiptNumber) {
+          receiptNumber = restAllocated.receiptNumber;
+        } else {
+          receiptCounter += 1;
+          receiptNumber = `SA-${year}-${String(receiptCounter).padStart(6, '0')}`;
+        }
+
         canonicalData = {
           receiptNumber,
           transactionId: String(transactionId || `TX-${Date.now()}`).slice(0, 128),
@@ -1012,8 +1174,8 @@ export function createReceiptRouter() {
       if (!record) {
         res.status(404).json({
           verdict: 'not_found',
-          headline: 'SUSPECTED FORGERY / NOT IN OFFICIAL LEDGER',
-          summary: `Receipt "${qReceiptNumber}" does not exist in the official Success Allies database. Do NOT accept unverified screenshots or altered receipts.`,
+          headline: 'INVALID RECEIPT — RECEIPT IS NOT VALID',
+          summary: `Invalid receipt: Receipt "${qReceiptNumber}" does not exist in the official Success Allies database. Do NOT accept unverified screenshots or altered receipts.`,
           expectedSeal: '',
           checks: [
             {

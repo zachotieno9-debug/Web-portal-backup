@@ -1,11 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import jsQR from 'jsqr';
 import { Camera, ImageUp, X, AlertTriangle } from 'lucide-react';
+import { extractReceiptPayloadFromFile } from '../lib/receiptFileParser';
+import type { ParsedReceiptVerificationQuery } from '../lib/receiptSecurity';
+import { markExternalAppLaunchWindow, shortenExternalAppLaunchGrace } from '../lib/portalService';
 
 interface QrCodeScannerModalProps {
   open: boolean;
   onClose: () => void;
-  onDetected: (payload: string) => void;
+  onDetected: (payload: string, claimedOverrides?: Partial<ParsedReceiptVerificationQuery>) => void;
 }
 
 export function QrCodeScannerModal({ open, onClose, onDetected }: QrCodeScannerModalProps) {
@@ -14,7 +17,9 @@ export function QrCodeScannerModal({ open, onClose, onDetected }: QrCodeScannerM
   const streamRef = useRef<MediaStream | null>(null);
   const [cameraError, setCameraError] = useState<string>('');
   const [cameraActive, setCameraActive] = useState<boolean>(false);
-  const [scanHint, setScanHint] = useState<string>('Point your camera at a Success Allies receipt QR code or upload a receipt image.');
+  const [scanHint, setScanHint] = useState<string>(
+    'Point your camera at a Success Allies receipt QR code, or upload a receipt image/PDF.'
+  );
 
   useEffect(() => {
     if (!open) return;
@@ -34,7 +39,7 @@ export function QrCodeScannerModal({ open, onClose, onDetected }: QrCodeScannerM
     const startCamera = async () => {
       setCameraError('');
       if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
-        setCameraError('Camera access is not available in this browser. Upload a QR screenshot or image below instead.');
+        setCameraError('Camera access is not available in this browser. Upload a receipt image, screenshot, or PDF below.');
         return;
       }
       try {
@@ -82,7 +87,7 @@ export function QrCodeScannerModal({ open, onClose, onDetected }: QrCodeScannerM
       } catch {
         if (!cancelled) {
           setCameraError(
-            'Unable to open camera (permission denied or unavailable). Upload a QR image/screenshot below instead.'
+            'Unable to open camera (permission denied or unavailable). Upload a receipt image, screenshot, or PDF below instead.'
           );
         }
       }
@@ -96,34 +101,25 @@ export function QrCodeScannerModal({ open, onClose, onDetected }: QrCodeScannerM
     };
   }, [open, onClose, onDetected]);
 
-  const handleImageUpload = async (file?: File | null) => {
+  const handleFileUpload = async (file?: File | null) => {
+    shortenExternalAppLaunchGrace(30_000);
     if (!file) return;
     setCameraError('');
-    setScanHint('Decoding QR image...');
+    setScanHint('Decoding uploaded receipt file...');
     try {
-      const bitmap = await createImageBitmap(file);
-      const canvas = document.createElement('canvas');
-      canvas.width = bitmap.width;
-      canvas.height = bitmap.height;
-      const ctx = canvas.getContext('2d', { willReadFrequently: true });
-      if (!ctx) {
-        setCameraError('Could not read uploaded image.');
-        return;
-      }
-      ctx.drawImage(bitmap, 0, 0);
-      const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-      const decoded = jsQR(imgData.data, imgData.width, imgData.height, {
-        inversionAttempts: 'attemptBoth',
-      });
-      if (decoded?.data) {
-        onDetected(decoded.data.trim());
+      const extracted = await extractReceiptPayloadFromFile(file);
+      if (extracted.queryInput) {
+        onDetected(extracted.queryInput, extracted.claimedOverrides);
         onClose();
       } else {
-        setCameraError('No readable QR code detected in that image. Try a clearer crop or paste the QR URL.');
-        setScanHint('Point your camera at a Success Allies receipt QR code or upload a receipt image.');
+        setCameraError(
+          extracted.parseFailure ||
+            'Invalid receipt or no readable QR code detected in that file. Try a clearer crop or enter the receipt number.'
+        );
+        setScanHint('Point your camera at a Success Allies receipt QR code, or upload a receipt image/PDF.');
       }
     } catch {
-      setCameraError('Could not decode uploaded image file.');
+      setCameraError('Could not decode uploaded receipt file.');
     }
   };
 
@@ -169,15 +165,21 @@ export function QrCodeScannerModal({ open, onClose, onDetected }: QrCodeScannerM
         )}
 
         <div className="flex flex-col sm:flex-row gap-2 pt-1">
-          <label className="flex-1 min-h-[42px] px-4 py-2 rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white text-xs font-bold inline-flex items-center justify-center gap-2 cursor-pointer">
+          <label
+            data-allow-background-picker="true"
+            onPointerDown={() => markExternalAppLaunchWindow(300_000)}
+            onClick={() => markExternalAppLaunchWindow(300_000)}
+            className="flex-1 min-h-[42px] px-4 py-2 rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white text-xs font-bold inline-flex items-center justify-center gap-2 cursor-pointer"
+          >
             <ImageUp className="w-4 h-4" />
-            Upload Receipt QR Image
+            Upload Receipt Image or PDF
             <input
               type="file"
-              accept="image/*"
+              accept="image/*,application/pdf,.pdf"
+              data-allow-background-picker="true"
               className="hidden"
               onChange={(e) => {
-                void handleImageUpload(e.target.files?.[0]);
+                void handleFileUpload(e.target.files?.[0]);
                 e.target.value = '';
               }}
             />

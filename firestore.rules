@@ -1744,6 +1744,33 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    // 8c. Monotonic Receipt Number Sequence Counters (Finance Officers Only; Never Decreased or Deleted)
+    match /receiptCounters/{counterId} {
+      allow get: if isValidId(counterId) && (isFinanceOfficer() || isSecretary());
+      allow list: if isFinanceOfficer();
+
+      allow create: if isVerified() && isValidId(counterId) &&
+        isFinanceOfficer() &&
+        incoming().keys().hasAll(['lastSequence', 'lastReceiptNumber', 'updatedAt']) &&
+        incoming().keys().hasOnly(['lastSequence', 'lastReceiptNumber', 'updatedByUid', 'updatedAt']) &&
+        incoming().lastSequence is int && incoming().lastSequence >= 184 &&
+        incoming().lastReceiptNumber is string && incoming().lastReceiptNumber.size() >= 3 && incoming().lastReceiptNumber.size() <= 40 &&
+        (!('updatedByUid' in incoming()) || incoming().updatedByUid == request.auth.uid) &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() && isValidId(counterId) &&
+        isFinanceOfficer() &&
+        incoming().keys().hasAll(['lastSequence', 'lastReceiptNumber', 'updatedAt']) &&
+        incoming().keys().hasOnly(['lastSequence', 'lastReceiptNumber', 'updatedByUid', 'updatedAt']) &&
+        incoming().lastSequence is int &&
+        incoming().lastSequence > existing().lastSequence &&
+        incoming().lastReceiptNumber is string && incoming().lastReceiptNumber.size() >= 3 && incoming().lastReceiptNumber.size() <= 40 &&
+        (!('updatedByUid' in incoming()) || incoming().updatedByUid == request.auth.uid) &&
+        incoming().updatedAt == request.time;
+
+      allow delete: if false;
+    }
+
     // 9. Loans (Private per member + Finance Officers; strict two-stage governance & anti-self-approval)
     match /loans/{loanId} {
       allow get: if isValidId(loanId) && (

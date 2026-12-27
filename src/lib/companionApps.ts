@@ -57,6 +57,19 @@ const configuredTreasurerApkUrl =
   typeof import.meta !== 'undefined' ? readEnvString(import.meta.env?.VITE_ALLIES_TREASURER_APK_URL) : '';
 const configuredTreasurerVersionUrl =
   typeof import.meta !== 'undefined' ? readEnvString(import.meta.env?.VITE_ALLIES_TREASURER_VERSION_URL) : '';
+const configuredConnectApiBase =
+  typeof import.meta !== 'undefined' ? readEnvString(import.meta.env?.VITE_CONNECT_API_BASE) : '';
+
+export function resolveConnectTokenEndpoint(explicitEndpoint?: string): string {
+  const custom = (explicitEndpoint || '').trim();
+  if (custom) return custom;
+  const base = configuredConnectApiBase.replace(/\/+$/, '');
+  if (base) return `${base}/api/connect/token`;
+  if (typeof window !== 'undefined' && window.location?.origin) {
+    return `${window.location.origin.replace(/\/+$/, '')}/api/connect/token`;
+  }
+  return 'https://success-allies-2026-za.web.app/api/connect/token';
+}
 
 export const COMPANION_APPS: Record<CompanionAppId, CompanionAppDefinition> = {
   ally_member: {
@@ -310,6 +323,7 @@ export interface AllyMemberPresentParams {
   role: string;
   mode: 'screenshare' | 'video_presentation';
   micOwner?: 'browser' | 'ally_member';
+  tokenEndpoint?: string;
 }
 
 /**
@@ -322,6 +336,7 @@ export function buildAllyMemberPresentUri(params: AllyMemberPresentParams): stri
   const micOwner = params.micOwner || 'browser';
   const query = new URLSearchParams({
     meetingId: params.meetingId,
+    roomId: params.meetingId,
     title: params.meetingTitle.slice(0, 120),
     joinUrl: params.joinUrl,
     roomName: params.roomName,
@@ -338,24 +353,20 @@ export function buildAllyMemberPresentUri(params: AllyMemberPresentParams): stri
     floatingMic: micOwner === 'ally_member' ? 'true' : 'false',
     audioFocusPolicy: 'preserve_browser_audio',
     companionRole: 'ally_member_screenshare',
+    tokenEndpoint: resolveConnectTokenEndpoint(params.tokenEndpoint),
     portal: 'https://success-allies-2026-za.web.app',
   });
   return `allymember://present?${query.toString()}`;
 }
 
 /**
- * Attempts to launch the AllyMember Android companion app in translucent
- * overlay/background mode without closing or replacing the current browser tab.
- * Resolves true if the OS handled the deep link within 1.6s.
+ * Observes whether Android/OS responded to a custom-scheme deep link by
+ * briefly switching visibility, blurring the window, or hiding the page.
  */
-export function openAllyMemberPresentationBridge(
-  params: AllyMemberPresentParams
-): Promise<{ launched: boolean; uri: string }> {
-  const uri = buildAllyMemberPresentUri(params);
-  markExternalAppLaunchWindow(300_000);
+export function observeExternalAppLaunch(timeoutMs = 1600): Promise<boolean> {
   return new Promise((resolve) => {
     if (typeof window === 'undefined' || typeof document === 'undefined') {
-      resolve({ launched: false, uri });
+      resolve(false);
       return;
     }
 
@@ -367,7 +378,7 @@ export function openAllyMemberPresentationBridge(
       document.removeEventListener('visibilitychange', onHide);
       window.removeEventListener('blur', onBlur);
       window.removeEventListener('pagehide', onHide);
-      resolve({ launched, uri });
+      resolve(launched);
     };
     const onHide = () => {
       if (document.hidden) finish(true);
@@ -378,26 +389,52 @@ export function openAllyMemberPresentationBridge(
     window.addEventListener('blur', onBlur);
     window.addEventListener('pagehide', onHide);
 
-    const timer = window.setTimeout(() => finish(false), 1600);
-
-    try {
-      // Use a hidden iframe rather than navigating the top window so the active
-      // Success Allies meeting tab remains open and uninterrupted.
-      const iframe = document.createElement('iframe');
-      iframe.style.display = 'none';
-      iframe.src = uri;
-      document.body.appendChild(iframe);
-      window.setTimeout(() => {
-        try {
-          iframe.remove();
-        } catch {
-          // Ignore cleanup error
-        }
-      }, 1800);
-    } catch {
-      finish(false);
-    }
+    const timer = window.setTimeout(() => finish(false), timeoutMs);
   });
+}
+
+function dispatchCustomSchemeAnchor(uri: string): void {
+  const anchor = document.createElement('a');
+  anchor.href = uri;
+  anchor.rel = 'noopener';
+  anchor.style.position = 'fixed';
+  anchor.style.left = '-9999px';
+  anchor.style.top = '0';
+  document.body.appendChild(anchor);
+  try {
+    anchor.click();
+  } finally {
+    window.setTimeout(() => {
+      try {
+        anchor.remove();
+      } catch {
+        // Ignore cleanup error
+      }
+    }, 1800);
+  }
+}
+
+/**
+ * Attempts to launch the AllyMember Android companion app in translucent
+ * overlay/background mode without closing or replacing the current browser tab.
+ * Uses a direct anchor click (honored by Android Chrome far more reliably than
+ * a hidden iframe) and resolves true if the OS responded within 1.6s.
+ */
+export function openAllyMemberPresentationBridge(
+  params: AllyMemberPresentParams
+): Promise<{ launched: boolean; uri: string }> {
+  const uri = buildAllyMemberPresentUri(params);
+  markExternalAppLaunchWindow(300_000);
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return Promise.resolve({ launched: false, uri });
+  }
+  const launchedPromise = observeExternalAppLaunch(1600);
+  try {
+    dispatchCustomSchemeAnchor(uri);
+  } catch {
+    return Promise.resolve({ launched: false, uri });
+  }
+  return launchedPromise.then((launched) => ({ launched, uri }));
 }
 
 export interface AllyMemberScreenShareParams {
@@ -405,7 +442,10 @@ export interface AllyMemberScreenShareParams {
   uid: string;
   role: string;
   name: string;
+  joinUrl?: string;
+  meetingTitle?: string;
   micOwner?: 'browser' | 'ally_member';
+  tokenEndpoint?: string;
 }
 
 export function buildAllyMemberScreenShareUri(params: AllyMemberScreenShareParams): string {
@@ -419,6 +459,10 @@ export function buildAllyMemberScreenShareUri(params: AllyMemberScreenShareParam
     allowDuplicateMic: 'false',
     audioFocusPolicy: 'preserve_browser_audio',
     companionRole: 'ally_member_screenshare',
+    tokenEndpoint: resolveConnectTokenEndpoint(params.tokenEndpoint),
+    keepWebsiteOpen: 'true',
+    ...(params.joinUrl ? { joinUrl: params.joinUrl } : {}),
+    ...(params.meetingTitle ? { title: params.meetingTitle.slice(0, 120) } : {}),
   });
   return `allymember://share-screen?${query.toString()}`;
 }
@@ -427,8 +471,12 @@ export interface AllyMemberPipParams {
   roomId: string;
   uid: string;
   role: string;
+  name?: string;
   presenterName: string;
   presenterRole: string;
+  joinUrl?: string;
+  meetingTitle?: string;
+  audioEnabled?: boolean;
 }
 
 export function buildAllyMemberPipUri(params: AllyMemberPipParams): string {
@@ -436,12 +484,84 @@ export function buildAllyMemberPipUri(params: AllyMemberPipParams): string {
     roomId: params.roomId,
     uid: params.uid,
     role: params.role,
+    ...(params.name ? { name: params.name.slice(0, 80) } : {}),
     presenterName: params.presenterName.slice(0, 80),
     presenterRole: params.presenterRole,
+    overlay: 'translucent',
+    keepWebsiteOpen: 'true',
+    returnToWebsite: 'true',
     micOwner: 'browser',
     allowDuplicateMic: 'false',
     audioFocusPolicy: 'preserve_browser_audio',
+    ...(typeof params.audioEnabled === 'boolean'
+      ? { audioEnabled: params.audioEnabled ? 'true' : 'false' }
+      : {}),
+    ...(params.joinUrl ? { joinUrl: params.joinUrl } : {}),
+    ...(params.meetingTitle ? { title: params.meetingTitle.slice(0, 120) } : {}),
   });
   return `allymember://pip-mode?${query.toString()}`;
 }
+
+export interface AllyMemberAudioAssistParams {
+  meetingId: string;
+  meetingTitle: string;
+  roomName: string;
+  joinUrl?: string;
+  memberUid: string;
+  memberName: string;
+  role: string;
+  micOwner?: 'browser' | 'ally_member';
+}
+
+/**
+ * Builds the silent translucent AllyMember audio-assist deep link.
+ * Defaults to micOwner=browser and audioFocusPolicy=preserve_browser_audio so
+ * AllyMember only handles Android speaker/Bluetooth routing & focus support
+ * without opening a duplicate mic or replacing the active Chrome meeting tab.
+ */
+export function buildAllyMemberAudioAssistUri(params: AllyMemberAudioAssistParams): string {
+  const micOwner = params.micOwner || 'browser';
+  const query = new URLSearchParams({
+    roomId: params.meetingId,
+    meetingId: params.meetingId,
+    roomName: params.roomName,
+    title: params.meetingTitle.slice(0, 120),
+    uid: params.memberUid,
+    name: params.memberName.slice(0, 80),
+    role: params.role,
+    overlay: 'translucent',
+    backgroundMode: 'true',
+    keepWebsiteOpen: 'true',
+    micOwner,
+    allowDuplicateMic: 'false',
+    audioFocusPolicy: 'preserve_browser_audio',
+    companionRole: 'ally_member_audio_assist',
+    ...(params.joinUrl ? { joinUrl: params.joinUrl } : {}),
+  });
+  return `allymember://audio-assist?${query.toString()}`;
+}
+
+/**
+ * Programmatic fallback trigger for AllyMember's translucent background Audio Helper.
+ * Visible UI controls should prefer a real <a href={buildAllyMemberAudioAssistUri(...)}>
+ * so Android Chrome preserves full user activation gesture for the custom scheme.
+ */
+export function openAllyMemberAudioAssistBridge(
+  params: AllyMemberAudioAssistParams
+): Promise<{ launched: boolean; uri: string }> {
+  const uri = buildAllyMemberAudioAssistUri(params);
+  // Prevent transient Android app-switch events from triggering false Hold Mode
+  markExternalAppLaunchWindow(120_000);
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return Promise.resolve({ launched: false, uri });
+  }
+  const launchedPromise = observeExternalAppLaunch(1600);
+  try {
+    dispatchCustomSchemeAnchor(uri);
+  } catch {
+    return Promise.resolve({ launched: false, uri });
+  }
+  return launchedPromise.then((launched) => ({ launched, uri }));
+}
+
 

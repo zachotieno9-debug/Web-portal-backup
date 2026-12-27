@@ -1,12 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
 import {
+  buildAllyMemberAudioAssistUri,
+  buildAllyMemberPipUri,
   buildAllyMemberPresentUri,
+  buildAllyMemberScreenShareUri,
   COMPANION_APPS,
   evaluateCompanionAppStatus,
   getEligibleCompanionAppsForRole,
 } from './companionApps.ts';
 import {
+  ADAPTIVE_MIC_GAIN_MAX,
+  ADAPTIVE_MIC_GAIN_MIN,
   AudioRecoveryGuard,
   clampSafeVolume,
   classifyLocalAudioHealth,
@@ -14,12 +22,17 @@ import {
   classifyRemoteParticipantAudio,
   computeEffectivePlaybackVolume,
   computeReceiverStatsDelta,
+  computeSafeAdaptiveMicGain,
   computeSenderStatsDelta,
   CONNECT_AUDIO_CAPTURE_DEFAULTS,
   CONNECT_AUDIO_PUBLISH_DEFAULTS,
+  CONNECT_VIDEO_CAPTURE_DEFAULTS,
   deduplicateRemoteAudioTracks,
+  detectZeroPacketMediaStall,
   isAllyMemberCompanionForUser,
   resolveNextMicOwnership,
+  shouldTriggerHoldOnTrackEnd,
+  summarizeRemoteAudioIssues,
 } from './connectAudioEngine.ts';
 import { ConnectionQuality, ConnectionState, Track } from 'livekit-client';
 import { readFileSync, existsSync } from 'node:fs';
@@ -40,7 +53,12 @@ import {
   resolvePaymentCategoryMetadata,
   shouldShowPaymentPatienceNotice,
 } from './integrationMatching';
-import { deriveAttendanceRosterForDate, generateNextMeetingCode } from './minutesGenerator';
+import {
+  buildDeterministicSavaMinutesDraft,
+  deriveAttendanceRosterForDate,
+  extractMeetingInsightsFromTranscript,
+  generateNextMeetingCode,
+} from './minutesGenerator';
 import { buildMoneyFlowReport } from './moneyFlowAnalytics';
 import { runLocalSavaEngine } from './savaLocalEngine';
 import {
@@ -57,23 +75,36 @@ import {
 import { buildWeeklyCooperativeTrends, getIsoMonday } from './ledgerTrends';
 import { buildChairpersonAnalyticsReport } from './chairpersonAnalytics';
 import {
+  AUTO_SCHEDULED_MEETING_MARKER,
   buildConnectWhatsAppShareUrl,
+  classifyConnectMeetingForDashboard,
   computeConnectMeetingCountdown,
   computeUpdatedReconnectAttendance,
   CONNECT_QUICK_REACTIONS,
+  evaluateConnectMeetingActivationGate,
+  evaluateConnectMeetingJoinWindow,
   evaluateRecordingConsentGate,
   extractMeetingIdFromPathname,
   formatBytesHuman,
   formatDurationClock,
+  formatIsoToEatDateTime,
+  formatIsoToEatTime,
+  formatTranscriptSegmentLine,
   isConnectMeetingKeepAliveActive,
+  isConnectParticipantFresh,
+  parseEatScheduledStartMs,
   parseMeetingIdFromInput,
   setConnectMeetingKeepAlive,
 } from './connectHelpers';
+import express from 'express';
 import {
   buildMeetingJoinUrl,
+  buildScheduledDispatchPlan,
+  createConnectRouter,
   createPresignedS3GetUrl,
   generateCryptographicMeetingId,
   resolveLiveKitRolePermissions,
+  resolveScheduledMondayWave,
 } from '../../server/connectRoutes';
 import {
   assessMemberLoanCapacity,
@@ -152,6 +183,7 @@ import {
   verifyDigitalReceiptAuthenticity,
   verifyReceiptOfflineQrPreview,
 } from './receiptSecurity';
+import { parseReceiptTextLines } from './receiptFileParser';
 import {
   buildServerCanonicalString,
   computeReceiptHmacSha256,
@@ -172,10 +204,12 @@ import { validateCreditEvaluationRequest } from '../../server/creditRoutes';
 import { DIRTY_DOZEN_TESTS } from '../../firestore.rules.test';
 import {
   APPROVED_2027_MEETINGS,
+  buildUpcomingAgendasCatalog,
   generate2027ApprovedSchedule,
   getApproved2027MeetingByDate,
   isScheduledMeetingMonday,
   RECOMMENDED_ADDITIONAL_AGENDA_ITEMS,
+  resolveConnectDayAgenda,
 } from './fortnightly2027Calendar';
 import { verifyWhatsAppSignature } from '../../server/whatsappRoutes';
 import {
@@ -1693,8 +1727,9 @@ test('AllyMember 8:10 AM & 9:10 PM EAT Bell + Multi-Stage Schedule: 5-stage time
   assert.equal(state905.isNineTenMeetStartWindow, false);
 
   const stages905 = getMondayMeetScheduleStages(state905);
-  assert.equal(stages905.length, 5);
+  assert.equal(stages905.length, 6);
   assert.equal(stages905.find((s) => s.key === '810am_agenda_link')?.state, 'completed');
+  assert.equal(stages905.find((s) => s.key === '830pm_reminder')?.state, 'completed');
   assert.equal(stages905.find((s) => s.key === '9pm_notice')?.state, 'completed');
   assert.equal(stages905.find((s) => s.key === '905pm_final_call')?.state, 'active');
   assert.equal(stages905.find((s) => s.key === '910pm_sound_bell')?.state, 'upcoming');
@@ -1713,7 +1748,9 @@ test('AllyMember 8:10 AM & 9:10 PM EAT Bell + Multi-Stage Schedule: 5-stage time
   assert.ok(alertUri.startsWith('allymember://meet-alert?'));
   const parsed = new URL(alertUri);
   assert.equal(parsed.searchParams.get('earlyNoticeTime'), '08:10_EAT');
+  assert.equal(parsed.searchParams.get('midNoticeTime'), '20:30_EAT');
   assert.equal(parsed.searchParams.get('noticeTime'), '21:00_EAT');
+  assert.equal(parsed.searchParams.get('linkActivatesAt'), '21:00_EAT');
   assert.equal(parsed.searchParams.get('soundTime'), '21:10_EAT');
   assert.equal(parsed.searchParams.get('cadence'), 'fortnightly_14d');
   assert.equal(parsed.searchParams.get('soundProfile'), 'cooperative_bell_910pm');
@@ -3589,7 +3626,8 @@ test('Success Allies Connect: 1-hour countdown timer, 10-minute blink warning, r
   });
   assert.equal(overtime.status, 'overtime');
   assert.equal(overtime.formattedRemaining, '+02:00 OT');
-  assert.equal(overtime.isFinalTenMinutesWarning, true);
+  // Blinking red warning must disappear after the 10-minute window ends at 60m
+  assert.equal(overtime.isFinalTenMinutesWarning, false);
 
   // Active meeting keepalive guard
   assert.equal(isConnectMeetingKeepAliveActive(), false);
@@ -4733,8 +4771,8 @@ test('Success Allies Connect Adaptive Audio Engine: constraints, safe volume, de
   assert.equal(CONNECT_AUDIO_CAPTURE_DEFAULTS.echoCancellation, true);
   assert.equal(CONNECT_AUDIO_CAPTURE_DEFAULTS.noiseSuppression, true);
   assert.equal(CONNECT_AUDIO_CAPTURE_DEFAULTS.autoGainControl, true);
-  assert.equal(CONNECT_AUDIO_CAPTURE_DEFAULTS.sampleRate, 48000);
-  assert.equal(CONNECT_AUDIO_CAPTURE_DEFAULTS.channelCount, 1);
+  assert.deepEqual(CONNECT_AUDIO_CAPTURE_DEFAULTS.sampleRate, { ideal: 48000 });
+  assert.deepEqual(CONNECT_AUDIO_CAPTURE_DEFAULTS.channelCount, { ideal: 1 });
   assert.equal(CONNECT_AUDIO_PUBLISH_DEFAULTS.audioPreset.maxBitrate, 32_000);
   assert.equal(CONNECT_AUDIO_PUBLISH_DEFAULTS.audioPreset.priority, 'high');
   assert.equal(CONNECT_AUDIO_PUBLISH_DEFAULTS.dtx, false);
@@ -5018,6 +5056,22 @@ test('Profile Picture Upload & Camera Capture: preserves compressed base64 data 
   const sharedViewsText = readFileSync(resolve(process.cwd(), 'src/components/SharedViews.tsx'), 'utf8');
   assert.ok(!sharedViewsText.includes('capture="user"'), 'Must not force OS camera-only on gallery upload input');
   assert.ok(sharedViewsText.includes('openInPageCamera'));
+  assert.ok(sharedViewsText.includes('data-allow-background-picker="true"'));
+  assert.ok(sharedViewsText.includes('shortenExternalAppLaunchGrace(30_000)'));
+  assert.ok(sharedViewsText.includes('persistAvatarSelection'));
+  assert.ok(sharedViewsText.includes('currentUser.profilePictureUrl ?? m.profilePictureUrl'));
+
+  const portalText = readFileSync(resolve(process.cwd(), 'src/components/AuthenticatedPortal.tsx'), 'utf8');
+  assert.ok(portalText.includes('pointerdown'));
+  assert.ok(portalText.includes('<MemberDirectoryView directory={directory} currentUser={userAccount} />'));
+
+  const savaText = readFileSync(resolve(process.cwd(), 'src/components/SavaChatbot.tsx'), 'utf8');
+  assert.ok(savaText.includes('data-allow-background-picker="true"'));
+  assert.ok(savaText.includes('shortenExternalAppLaunchGrace(30_000)'));
+  assert.ok(savaText.includes("timeZone: 'Africa/Nairobi'"));
+
+  const portalServiceText = readFileSync(resolve(process.cwd(), 'src/lib/portalService.ts'), 'utf8');
+  assert.ok(portalServiceText.includes('await updateDoc(dirRef'));
 });
 
 test('Chairperson Executive Analytics: correlates attendance vs finances, builds Treasurer pipeline funnel, prevents double-counting, and computes loan capacity', () => {
@@ -5538,6 +5592,1516 @@ test('Secure Digital Receipt System: genuine HMAC receipt, tampering detection, 
   const previewOnly = verifyReceiptOfflineQrPreview(backendRecord.qrPayload);
   assert.equal(previewOnly.verdict, 'offline_unverified');
   assert.equal(previewOnly.offlinePreview?.receiptNumber, 'SA-2026-000185');
+
+  // Scenario 10: Fabricated receipt explicitly returns INVALID RECEIPT headline
+  assert.ok(unknownRes.headline.toUpperCase().includes('INVALID RECEIPT'));
+
+  // Scenario 11: Uploaded PDF text extraction + visible-text-vs-QR tamper detection
+  const extractedPdfFields = parseReceiptTextLines([
+    'SUCCESS ALLIES',
+    'OFFICIAL PAYMENT RECEIPT',
+    'RECEIPT NUMBER',
+    'SA-2026-000185',
+    'DATE & TIME',
+    '25 Dec 2026 • 7:15 PM EAT',
+    'MEMBER NAME',
+    'ALICE WAMBUI',
+    'MEMBER ID',
+    'SA-MEM-001',
+    'PAYMENT CATEGORY',
+    'Weekly Contribution',
+    'PAYMENT METHOD',
+    'M-Pesa',
+    'M-PESA TRANSACTION REFERENCE',
+    'UAB9900185',
+    'AMOUNT RECEIVED',
+    'KSh 200.00',
+  ]);
+  assert.equal(extractedPdfFields.receiptNumber, 'SA-2026-000185');
+  assert.equal(extractedPdfFields.claimedMemberName, 'ALICE WAMBUI');
+  assert.equal(extractedPdfFields.claimedMemberCode, 'SA-MEM-001');
+  assert.equal(extractedPdfFields.claimedTxId, 'UAB9900185');
+  assert.equal(extractedPdfFields.claimedAmountKes, 200);
+
+  const genuineUploadedPdf = verifyDigitalReceiptAuthenticity({
+    queryInput: backendRecord.qrPayload,
+    receipts: [clientReceipt],
+    transactions: [postedTx],
+    contributions: [],
+    claimedOverrides: extractedPdfFields,
+  });
+  assert.equal(genuineUploadedPdf.verdict, 'authentic');
+
+  // Visually altered PDF amount (KSh 2,500.00) while keeping authentic QR payload (amt=200) must fail
+  const tamperedUploadedPdf = verifyDigitalReceiptAuthenticity({
+    queryInput: backendRecord.qrPayload,
+    receipts: [clientReceipt],
+    transactions: [postedTx],
+    contributions: [],
+    claimedOverrides: {
+      ...extractedPdfFields,
+      claimedAmountKes: 2500,
+    },
+  });
+  assert.equal(tamperedUploadedPdf.verdict, 'tampered');
+  assert.ok(tamperedUploadedPdf.headline.toUpperCase().includes('INVALID RECEIPT'));
+  assert.ok(tamperedUploadedPdf.fieldMismatches?.some((m) => m.field.includes('Amount')));
+
+  // Conflicting Receipt Number between PDF text and QR payload must fail even if both are real formats
+  const conflictingReceiptNumberPdf = verifyDigitalReceiptAuthenticity({
+    queryInput: backendRecord.qrPayload,
+    receipts: [clientReceipt],
+    transactions: [postedTx],
+    contributions: [],
+    claimedOverrides: {
+      receiptNumber: 'SA-2026-000999',
+    },
+  });
+  assert.equal(conflictingReceiptNumberPdf.verdict, 'tampered');
+  assert.ok(conflictingReceiptNumberPdf.fieldMismatches?.some((m) => m.field.includes('Receipt Number')));
+});
+
+test('Official Branded PDFs & Receipt Card: circular gold-ringed logo, translucent watermark, and unboxed QR coverage', () => {
+  const pdfExportSrc = readFileSync(resolve(process.cwd(), 'src/lib/pdfExport.ts'), 'utf-8');
+  assert.ok(pdfExportSrc.includes('loadBrandAssetsForPdf'));
+  assert.ok(pdfExportSrc.includes('addBrandedPageHeaderAndWatermark'));
+  assert.ok(pdfExportSrc.includes('addBrandedPageFooter'));
+  assert.equal(pdfExportSrc.includes('addBrandHeader('), false, 'Legacy logo-less addBrandHeader must not remain');
+  assert.ok(pdfExportSrc.includes('const zoom = 1.06;'), 'Circular clip must zoom past outer white image edges');
+  assert.ok(pdfExportSrc.includes('SAMPLE DESIGN ONLY • NOT A VALID PAYMENT RECEIPT'));
+  assert.ok(pdfExportSrc.includes('OFFICIAL LOAN DISBURSEMENT RECEIPT'));
+
+  const receiptCardSrc = readFileSync(resolve(process.cwd(), 'src/components/ReceiptPreviewCard.tsx'), 'utf-8');
+  assert.ok(receiptCardSrc.includes('scale-[1.06]'));
+  assert.ok(receiptCardSrc.includes('flex-row items-start'));
+});
+
+// -----------------------------------------------------------------------------
+// CONNECT ADAPTIVE AUDIO ENGINE V2: SAFETY, STALL RECOVERY & ANDROID BLUETOOTH
+// -----------------------------------------------------------------------------
+test('Connect Adaptive Audio v2: ideal Bluetooth-safe constraints, bounded gain without packet-loss boosting, stall & Hold guards', () => {
+  // 1. Ideal constraints preserve AEC/NS/AGC & support Bluetooth HFP/SCO sample rates cleanly
+  assert.equal(CONNECT_AUDIO_CAPTURE_DEFAULTS.echoCancellation, true);
+  assert.equal(CONNECT_AUDIO_CAPTURE_DEFAULTS.noiseSuppression, true);
+  assert.equal(CONNECT_AUDIO_CAPTURE_DEFAULTS.autoGainControl, true);
+  assert.deepEqual(CONNECT_AUDIO_CAPTURE_DEFAULTS.sampleRate, { ideal: 48000 });
+  assert.equal(CONNECT_AUDIO_PUBLISH_DEFAULTS.dtx, false);
+  assert.equal(CONNECT_AUDIO_PUBLISH_DEFAULTS.red, true);
+  assert.ok(CONNECT_VIDEO_CAPTURE_DEFAULTS.resolution);
+
+  // 2. Bounded adaptive mic gain: raises weak vocal speech gently when network is healthy
+  const weakVocal = classifyMicSignal(0.008, 0.12);
+  const boosted = computeSafeAdaptiveMicGain({
+    currentGain: 1.0,
+    sample: weakVocal,
+    consecutiveWeakSamples: 6,
+    packetLossPct: 0.5,
+    micOn: true,
+    localHold: false,
+    roomState: ConnectionState.Connected,
+  });
+  assert.ok(boosted > 1.0 && boosted <= ADAPTIVE_MIC_GAIN_MAX);
+
+  // Must NEVER boost microphone gain when packet loss >= 4% or reconnecting
+  const blockedOnLoss = computeSafeAdaptiveMicGain({
+    currentGain: 1.0,
+    sample: weakVocal,
+    consecutiveWeakSamples: 12,
+    packetLossPct: 6.5,
+    micOn: true,
+    localHold: false,
+    roomState: ConnectionState.Connected,
+  });
+  assert.equal(blockedOnLoss, 1.0);
+
+  const blockedOnReconnect = computeSafeAdaptiveMicGain({
+    currentGain: 1.0,
+    sample: weakVocal,
+    consecutiveWeakSamples: 12,
+    packetLossPct: 0,
+    micOn: true,
+    localHold: false,
+    roomState: ConnectionState.Reconnecting,
+  });
+  assert.equal(blockedOnReconnect, 1.0);
+
+  // Immediately steps down on clipping peaks >= 0.90 and obeys lower bound [0.75, 2.0]
+  const clippedSample = classifyMicSignal(0.25, 0.97);
+  const reduced = computeSafeAdaptiveMicGain({
+    currentGain: 1.2,
+    sample: clippedSample,
+    consecutiveWeakSamples: 0,
+    packetLossPct: 0,
+    micOn: true,
+    localHold: false,
+    roomState: ConnectionState.Connected,
+  });
+  assert.ok(reduced < 1.2 && reduced >= ADAPTIVE_MIC_GAIN_MIN);
+
+  // 3. Bluetooth / app-switch / screen-share track ends must attempt recovery, not falsely mute room
+  assert.equal(
+    shouldTriggerHoldOnTrackEnd({
+      intentionalMute: false,
+      alreadyOnHold: false,
+      externalAppLaunchActive: false,
+      screenSharingActive: false,
+      recentDeviceChange: true,
+      priorRestartAttempted: true,
+    }),
+    'attempt_track_recovery'
+  );
+  assert.equal(
+    shouldTriggerHoldOnTrackEnd({
+      intentionalMute: false,
+      alreadyOnHold: false,
+      externalAppLaunchActive: false,
+      screenSharingActive: true,
+      recentDeviceChange: false,
+      priorRestartAttempted: true,
+    }),
+    'attempt_track_recovery'
+  );
+  assert.equal(
+    shouldTriggerHoldOnTrackEnd({
+      intentionalMute: false,
+      alreadyOnHold: false,
+      externalAppLaunchActive: false,
+      screenSharingActive: false,
+      recentDeviceChange: false,
+      priorRestartAttempted: false,
+    }),
+    'attempt_track_recovery'
+  );
+  assert.equal(
+    shouldTriggerHoldOnTrackEnd({
+      intentionalMute: false,
+      alreadyOnHold: false,
+      externalAppLaunchActive: false,
+      screenSharingActive: false,
+      recentDeviceChange: false,
+      priorRestartAttempted: true,
+    }),
+    'engage_hold'
+  );
+
+  // 4. Zero-packet media stall detection
+  assert.equal(
+    detectZeroPacketMediaStall({
+      audioMuted: false,
+      hasSubscribedAudioTrack: true,
+      isSpeaking: true,
+      delta: {
+        dtSeconds: 3,
+        incomingBitrateKbps: 0,
+        deltaPacketsReceived: 0,
+        deltaPacketsLost: 0,
+        packetLossPct: 0,
+        jitterMs: 0,
+        jitterBufferDelayMs: 0,
+        deltaConcealedSamples: 0,
+        concealmentRatio: 0,
+        deltaAudioEnergy: 0,
+      },
+    }),
+    true
+  );
+  assert.equal(
+    detectZeroPacketMediaStall({
+      audioMuted: true,
+      hasSubscribedAudioTrack: true,
+      isSpeaking: true,
+      delta: {
+        dtSeconds: 3,
+        incomingBitrateKbps: 0,
+        deltaPacketsReceived: 0,
+        deltaPacketsLost: 0,
+        packetLossPct: 0,
+        jitterMs: 0,
+        jitterBufferDelayMs: 0,
+        deltaConcealedSamples: 0,
+        concealmentRatio: 0,
+        deltaAudioEnergy: 0,
+      },
+    }),
+    false
+  );
+
+  // 5. Remote audio summary categorizes sender vs network vs playback issues cleanly
+  const summarySender = summarizeRemoteAudioIssues({
+    u1: {
+      identity: 'Faith Akinyi',
+      tier: 'Poor',
+      origin: 'sender',
+      reason: 'Weak microphone input from speaker',
+      incomingBitrateKbps: 24,
+      packetLossPct: 0,
+      jitterMs: 4,
+      concealmentRatio: 0,
+      jitterBufferDelayMs: 12,
+      isSilentInput: false,
+      isWeakInput: true,
+      isPlaybackStalled: false,
+      updatedAtMs: 1000,
+    },
+  });
+  assert.equal(summarySender.hasIssue, true);
+  assert.ok(summarySender.label.includes('Faith Akinyi'));
+  assert.ok(summarySender.label.includes('weak microphone input'));
+
+  // 6. Verify ConnectLiveRoom no longer keeps an active OscillatorNode routed to ctx.destination
+  const liveRoomSrc = readFileSync(
+    resolve(process.cwd(), 'src/components/connect/ConnectLiveRoom.tsx'),
+    'utf-8'
+  );
+  assert.equal(liveRoomSrc.includes('silentGain.connect(keepAliveCtx.destination)'), false);
+  assert.ok(liveRoomSrc.includes('AdaptiveSpeechLevelProcessor'));
+});
+
+test('AllyMember Audio Helper Bridge: preserves browser mic ownership, Chrome tab & focus policy', () => {
+  const uri = buildAllyMemberAudioAssistUri({
+    meetingId: 'sac_audio_123',
+    meetingTitle: 'Monday Savings Review',
+    roomName: 'sac_room_123',
+    joinUrl: 'https://success-allies-2026-za.web.app/meeting/sac_audio_123',
+    memberUid: 'uid_member_1',
+    memberName: 'Faith Akinyi',
+    role: 'treasurer',
+  });
+  assert.ok(uri.startsWith('allymember://audio-assist?'));
+  const parsed = new URL(uri);
+  assert.equal(parsed.protocol, 'allymember:');
+  assert.equal(parsed.hostname, 'audio-assist');
+  assert.equal(parsed.searchParams.get('roomId'), 'sac_audio_123');
+  assert.equal(parsed.searchParams.get('meetingId'), 'sac_audio_123');
+  assert.equal(parsed.searchParams.get('micOwner'), 'browser');
+  assert.equal(parsed.searchParams.get('allowDuplicateMic'), 'false');
+  assert.equal(parsed.searchParams.get('audioFocusPolicy'), 'preserve_browser_audio');
+  assert.equal(parsed.searchParams.get('overlay'), 'translucent');
+  assert.equal(parsed.searchParams.get('keepWebsiteOpen'), 'true');
+  assert.equal(parsed.searchParams.get('companionRole'), 'ally_member_audio_assist');
+
+  const companionSrc = readFileSync(
+    resolve(process.cwd(), 'src/lib/companionApps.ts'),
+    'utf-8'
+  );
+  assert.equal(companionSrc.includes("createElement('iframe')"), true);
+  // Ensure audio-assist & presentation bridges do not use blocked hidden iframes
+  const audioAssistFnIdx = companionSrc.indexOf('export function openAllyMemberAudioAssistBridge');
+  const audioAssistFnSrc = companionSrc.slice(audioAssistFnIdx);
+  assert.equal(audioAssistFnSrc.includes('iframe'), false);
+  assert.ok(audioAssistFnSrc.includes('dispatchCustomSchemeAnchor'));
+  const presentFnIdx = companionSrc.indexOf('export function openAllyMemberPresentationBridge');
+  const presentFnSrc = companionSrc.slice(presentFnIdx, companionSrc.indexOf('export interface AllyMemberScreenShareParams'));
+  assert.equal(presentFnSrc.includes('iframe'), false);
+  assert.ok(presentFnSrc.includes('dispatchCustomSchemeAnchor'));
+
+  const liveRoomSrc = readFileSync(
+    resolve(process.cwd(), 'src/components/connect/ConnectLiveRoom.tsx'),
+    'utf-8'
+  );
+  assert.ok(liveRoomSrc.includes('buildAllyMemberAudioAssistUri'));
+  assert.ok(liveRoomSrc.includes('href={audioAssistUri}'));
+  assert.ok(liveRoomSrc.includes('href={allyMemberPresentUri}'));
+  assert.ok(liveRoomSrc.includes('Audio Helper (AllyMember)'));
+  assert.ok(liveRoomSrc.includes('observeExternalAppLaunch'));
+  assert.ok(liveRoomSrc.includes('No response from AllyMember on this device'));
+  assert.ok(liveRoomSrc.includes('participantLocalMutesRef.current[identity]'));
+  assert.equal(liveRoomSrc.includes('sampleRate: 48000'), false);
+});
+
+test('AllyMember Floating PiP & Screen Share deep-link contracts preserve Maximize URL, dual roles, and mic state', () => {
+  const pipUri = buildAllyMemberPipUri({
+    roomId: 'sac_pip_789',
+    uid: 'uid_member_7',
+    role: 'member',
+    name: 'Brian Omondi',
+    presenterName: 'Mary Atieno',
+    presenterRole: 'chairperson',
+    joinUrl: 'https://success-allies-2026-za.web.app/meeting/sac_pip_789',
+    meetingTitle: 'Weekly Strategy Call',
+    audioEnabled: true,
+  });
+  const parsedPip = new URL(pipUri);
+  assert.equal(parsedPip.protocol, 'allymember:');
+  assert.equal(parsedPip.hostname, 'pip-mode');
+  assert.equal(parsedPip.searchParams.get('roomId'), 'sac_pip_789');
+  assert.equal(parsedPip.searchParams.get('uid'), 'uid_member_7');
+  assert.equal(parsedPip.searchParams.get('role'), 'member');
+  assert.equal(parsedPip.searchParams.get('name'), 'Brian Omondi');
+  assert.equal(parsedPip.searchParams.get('presenterName'), 'Mary Atieno');
+  assert.equal(parsedPip.searchParams.get('presenterRole'), 'chairperson');
+  assert.equal(parsedPip.searchParams.get('audioEnabled'), 'true');
+  assert.equal(parsedPip.searchParams.get('returnToWebsite'), 'true');
+  assert.equal(parsedPip.searchParams.get('keepWebsiteOpen'), 'true');
+  assert.equal(
+    parsedPip.searchParams.get('joinUrl'),
+    'https://success-allies-2026-za.web.app/meeting/sac_pip_789'
+  );
+  assert.equal(parsedPip.searchParams.get('micOwner'), 'browser');
+  assert.equal(parsedPip.searchParams.get('allowDuplicateMic'), 'false');
+
+  const shareUri = buildAllyMemberScreenShareUri({
+    roomId: 'sac_pip_789',
+    uid: 'uid_member_7',
+    role: 'treasurer',
+    name: 'Mary Atieno',
+    joinUrl: 'https://success-allies-2026-za.web.app/meeting/sac_pip_789',
+    meetingTitle: 'Weekly Strategy Call',
+    tokenEndpoint: 'https://connect.example.org/api/connect/token',
+  });
+  const parsedShare = new URL(shareUri);
+  assert.equal(parsedShare.protocol, 'allymember:');
+  assert.equal(parsedShare.hostname, 'share-screen');
+  assert.equal(parsedShare.searchParams.get('keepWebsiteOpen'), 'true');
+  assert.equal(
+    parsedShare.searchParams.get('joinUrl'),
+    'https://success-allies-2026-za.web.app/meeting/sac_pip_789'
+  );
+  assert.equal(
+    parsedShare.searchParams.get('tokenEndpoint'),
+    'https://connect.example.org/api/connect/token'
+  );
+  assert.equal(parsedShare.searchParams.get('allowDuplicateMic'), 'false');
+
+  const presentUri = buildAllyMemberPresentUri({
+    meetingId: 'sac_pip_789',
+    meetingTitle: 'Weekly Strategy Call',
+    joinUrl: 'https://success-allies-2026-za.web.app/meeting/sac_pip_789',
+    roomName: 'sac_pip_789',
+    memberUid: 'uid_member_7',
+    memberName: 'Mary Atieno',
+    role: 'treasurer',
+    mode: 'screenshare',
+    tokenEndpoint: 'https://connect.example.org/api/connect/token',
+  });
+  const parsedPresent = new URL(presentUri);
+  assert.equal(parsedPresent.protocol, 'allymember:');
+  assert.equal(parsedPresent.hostname, 'present');
+  assert.equal(parsedPresent.searchParams.get('roomId'), 'sac_pip_789');
+  assert.equal(parsedPresent.searchParams.get('meetingId'), 'sac_pip_789');
+  assert.equal(
+    parsedPresent.searchParams.get('tokenEndpoint'),
+    'https://connect.example.org/api/connect/token'
+  );
+  assert.equal(parsedPresent.searchParams.get('companionRole'), 'ally_member_screenshare');
+  assert.equal(parsedPresent.searchParams.get('allowDuplicateMic'), 'false');
+
+  const liveRoomSrc = readFileSync(
+    resolve(process.cwd(), 'src/components/connect/ConnectLiveRoom.tsx'),
+    'utf-8'
+  );
+  assert.ok(liveRoomSrc.includes('buildAllyMemberPipUri'));
+  assert.ok(liveRoomSrc.includes('href={allyMemberPipUri}'));
+  assert.ok(liveRoomSrc.includes('Float PiP (AllyMember)'));
+  assert.ok(liveRoomSrc.includes('const visibleRemoteTiles = useMemo'));
+  assert.ok(liveRoomSrc.includes('Live via AllyMember'));
+  assert.ok(liveRoomSrc.includes('canScreenShare && !screenOn && !screenShareSupport.supported && screenShareSupport.isAndroid'));
+
+  const serverConnectSrc = readFileSync(
+    resolve(process.cwd(), 'server/connectRoutes.ts'),
+    'utf-8'
+  );
+  assert.ok(serverConnectSrc.includes("companionRoleRaw === 'ally_member_screenshare'"));
+  assert.ok(serverConnectSrc.includes('`${caller.uid}__allymember`'));
+  assert.ok(serverConnectSrc.includes('TrackSource.SCREEN_SHARE'));
+});
+
+test('Connect Screen-Lock Continuity: raw mic bypass on hidden, SignalReconnecting keepAlive, BFCache pagehide & safe Hold guard', () => {
+  assert.equal(
+    shouldTriggerHoldOnTrackEnd({
+      intentionalMute: false,
+      alreadyOnHold: false,
+      externalAppLaunchActive: false,
+      screenSharingActive: false,
+      recentDeviceChange: false,
+      priorRestartAttempted: true,
+      pageHidden: true,
+    }),
+    'attempt_track_recovery'
+  );
+
+  const liveRoomSrc = readFileSync(
+    resolve(process.cwd(), 'src/components/connect/ConnectLiveRoom.tsx'),
+    'utf-8'
+  );
+  assert.ok(liveRoomSrc.includes('ConnectionState.SignalReconnecting'));
+  assert.ok(liveRoomSrc.includes("document.visibilityState === 'hidden'"));
+  assert.ok(liveRoomSrc.includes('localAudio.stopProcessor()'));
+  assert.ok(liveRoomSrc.includes('if (event.persisted) return;'));
+  assert.ok(liveRoomSrc.includes('pageHidden: document.visibilityState === \'hidden\''));
+  assert.ok(liveRoomSrc.includes("setActionHandler('togglemicrophone'"));
+  assert.ok(liveRoomSrc.includes('mic_restart_on_unlock'));
+  assert.ok(liveRoomSrc.includes('if (ctx.retryCount > 15) return null;'));
+});
+
+test('Auto Monday Schedule Windows, 9:00 PM EAT Activation Gate & SAVA Minutes Intelligence', () => {
+  // 1. Monday 2027-01-04 schedule windows (EAT = UTC+3)
+  const mon810 = getNairobiClockState(Date.UTC(2027, 0, 4, 5, 10, 0));
+  assert.equal(mon810.isEightTenAmWindow, true);
+  assert.equal(mon810.isEightThirtyPmWindow, false);
+  assert.equal(mon810.isNinePmMeetWindow, false);
+
+  const mon2030 = getNairobiClockState(Date.UTC(2027, 0, 4, 17, 30, 0));
+  assert.equal(mon2030.isEightTenAmWindow, true);
+  assert.equal(mon2030.isEightThirtyPmWindow, true);
+  assert.equal(mon2030.isNinePmMeetWindow, false);
+
+  const mon2100 = getNairobiClockState(Date.UTC(2027, 0, 4, 18, 0, 0));
+  assert.equal(mon2100.isEightTenAmWindow, true);
+  assert.equal(mon2100.isEightThirtyPmWindow, true);
+  assert.equal(mon2100.isNinePmMeetWindow, true);
+
+  // 2. Activation gate locks auto-scheduled Monday meeting before 9:00 PM EAT
+  const autoMondayMeeting = {
+    meetingId: 'sa-2027-01-04',
+    title: 'Fortnightly General Meeting',
+    scheduledDate: '2027-01-04',
+    startTimeEat: '21:10',
+    description: `${AUTO_SCHEDULED_MEETING_MARKER} Official fortnightly sitting.`,
+    status: 'scheduled' as const,
+  };
+  assert.equal(
+    evaluateConnectMeetingActivationGate(autoMondayMeeting, Date.UTC(2027, 0, 4, 5, 10, 0)).isOpen,
+    false
+  );
+  assert.equal(
+    evaluateConnectMeetingActivationGate(autoMondayMeeting, Date.UTC(2027, 0, 4, 17, 30, 0)).isOpen,
+    false
+  );
+  assert.equal(
+    evaluateConnectMeetingActivationGate(autoMondayMeeting, Date.UTC(2027, 0, 4, 17, 59, 59)).isOpen,
+    false
+  );
+  assert.equal(
+    evaluateConnectMeetingActivationGate(autoMondayMeeting, Date.UTC(2027, 0, 4, 18, 0, 0)).isOpen,
+    true
+  );
+  assert.equal(
+    evaluateConnectMeetingActivationGate(autoMondayMeeting, Date.UTC(2027, 0, 4, 18, 10, 0)).isOpen,
+    true
+  );
+
+  // Manual ad-hoc meeting stays immediately joinable anytime
+  const manualMeeting = {
+    meetingId: 'sa-manual-01',
+    title: 'Ad-hoc Executive Check-in',
+    scheduledDate: '2027-01-06',
+    startTimeEat: '14:00',
+    description: 'Manual instant call.',
+    status: 'scheduled' as const,
+  };
+  assert.equal(
+    evaluateConnectMeetingActivationGate(manualMeeting, Date.UTC(2027, 0, 6, 6, 0, 0)).isOpen,
+    true
+  );
+
+  // 3. Transcript insight extraction matches approved members and never fabricates missing prayers
+  const approvedMembers = [
+    {
+      uid: 'u1',
+      displayName: 'Grace Wanjiku',
+      role: 'secretary' as const,
+      status: 'approved' as const,
+      memberCode: 'SA-001',
+      joinedDate: '2026-01-01',
+    },
+    {
+      uid: 'u2',
+      displayName: 'Peter Omondi',
+      role: 'treasurer' as const,
+      status: 'approved' as const,
+      memberCode: 'SA-002',
+      joinedDate: '2026-01-01',
+    },
+  ];
+  const fullInsights = extractMeetingInsightsFromTranscript(
+    [
+      'Opening prayer was led by Grace.',
+      'Peter Omondi: Proposed setting welfare reserve at KSh 5,000.',
+      'Closing prayer led by Peter Omondi.',
+    ].join('\n'),
+    approvedMembers,
+    [{ senderName: 'Grace Wanjiku', message: 'I second the welfare reserve motion.' }]
+  );
+  assert.equal(fullInsights.openingPrayerBy, 'Grace Wanjiku');
+  assert.equal(fullInsights.closingPrayerBy, 'Peter Omondi');
+  assert.ok(fullInsights.memberActivities.length >= 1);
+
+  const emptyPrayerInsights = extractMeetingInsightsFromTranscript(
+    'General discussion about upcoming contribution dates.',
+    approvedMembers
+  );
+  assert.equal(emptyPrayerInsights.openingPrayerBy, '');
+  assert.equal(emptyPrayerInsights.closingPrayerBy, '');
+
+  // 4. Sequential meeting code increments cleanly
+  assert.equal(
+    generateNextMeetingCode(
+      [{ meetingNumber: 'SA-MTG-009' }],
+      [{ meetingNumber: 'SA-MTG-010' }]
+    ),
+    'SA-MTG-011'
+  );
+
+  // 5. SAVA indexes approved minutes as binding policy and excludes drafts/submitted
+  const savaPolicyRes = runLocalSavaEngine({
+    query: 'What is our approved policy on welfare reserve?',
+    userAccount: approvedMembers[0],
+    allUsers: [],
+    directory: approvedMembers,
+    groupConfig: {
+      weeklyContributionKes: 200,
+      growthPercentage: 25,
+      savingsPercentage: 75,
+      loanEligibilityMonths: 12,
+      absencePenaltyKes: 100,
+      latePenaltyKes: 50,
+      meetingDay: 'Monday',
+      meetingTime: '9:10 PM EAT',
+      mshwariNote: '',
+      loanInterestConfigured: true,
+      loanInterestRatePercent: 3,
+      loanInterestPolicyNote: '',
+      groupStartDate: '2027-01-04',
+      updatedByUid: 'u_chair',
+      updatedByName: 'Chair',
+    },
+    meetings: [],
+    minutes: [
+      {
+        id: 'm_approved',
+        meetingId: 'mtg_10',
+        meetingNumber: 'SA-MTG-010',
+        meetingTitle: 'Fortnightly Sitting',
+        meetingDate: '2027-01-04',
+        meetingTime: '9:10 PM EAT',
+        venue: 'Success Allies Connect',
+        attendeesList: 'Grace Wanjiku, Peter Omondi',
+        apologiesList: 'None',
+        openingPrayerBy: 'Grace Wanjiku',
+        agendaItems: 'Welfare reserve policy',
+        discussionNotes: 'Members reviewed the welfare reserve.',
+        resolutions: 'Welfare reserve set at KSh 5,000 for 2027.',
+        aob: '',
+        closingNote: 'Meeting adjourned at 10:10 PM EAT.',
+        closingPrayerBy: 'Peter Omondi',
+        formattedDocument: 'SA-MTG-010: Welfare reserve set at KSh 5,000 for 2027.',
+        status: 'approved',
+        rejectionReason: '',
+        authoredByUid: 'u1',
+        authoredByName: 'Grace Wanjiku',
+        approvedByUid: 'u_chair',
+        approvedByName: 'Chair',
+      },
+      {
+        id: 'm_draft',
+        meetingId: 'mtg_11',
+        meetingNumber: 'SA-MTG-011',
+        meetingTitle: 'Unapproved Draft Sitting',
+        meetingDate: '2027-01-18',
+        meetingTime: '9:10 PM EAT',
+        venue: 'Success Allies Connect',
+        attendeesList: 'Grace Wanjiku',
+        apologiesList: 'None',
+        openingPrayerBy: '',
+        agendaItems: 'Welfare reserve draft',
+        discussionNotes: 'Draft only.',
+        resolutions: 'DRAFT_ONLY_WELFARE_999999',
+        aob: '',
+        closingNote: '',
+        closingPrayerBy: '',
+        formattedDocument: 'DRAFT_ONLY_WELFARE_999999',
+        status: 'draft',
+        rejectionReason: '',
+        authoredByUid: 'u1',
+        authoredByName: 'Grace Wanjiku',
+        approvedByUid: '',
+        approvedByName: '',
+      },
+    ],
+    contributions: [],
+    transactions: [],
+    receipts: [],
+    loans: [],
+    repayments: [],
+    announcements: [],
+    attendanceRecords: [],
+    meetingResponses: [],
+    auditLogs: [],
+    clockState: mon2100,
+    officialContacts: null,
+    approvedKbChunks: [],
+  });
+  assert.ok(savaPolicyRes.answer.includes('Binding Approved Policy'));
+  assert.ok(savaPolicyRes.answer.includes('SA-MTG-010'));
+  assert.ok(!savaPolicyRes.answer.includes('DRAFT_ONLY_WELFARE_999999'));
+});
+
+
+test('Zero-Cost Deterministic SAVA Minutes Fallback & Free GitHub Actions Cron Endpoint (Live HTTP Proof)', async () => {
+  // 1. Deterministic SAVA fallback works with zero GEMINI_API_KEY and never invents names
+  const approvedMembers = [
+    { displayName: 'Grace Wanjiku' },
+    { displayName: 'Peter Omondi' },
+    { displayName: 'Lucy Otieno' },
+  ];
+  const fallbackDraft = buildDeterministicSavaMinutesDraft({
+    meetingTitle: 'Fortnightly General Meeting',
+    scheduledDate: '2027-01-04',
+    startTimeEat: '21:10',
+    resolvedAgenda: '1. Launch review\n2. Contribution targets',
+    meetingCode: 'SA-MTG-011',
+    transcriptText: [
+      'Opening prayer was led by Grace.',
+      'Peter Omondi: Proposed keeping weekly target at KSh 200.',
+      'All members agreed to adopt the KSh 200 weekly target.',
+      'Action: Treasurer to prepare the January ledger summary.',
+      'AOB: Review February venue options.',
+      'Closing prayer led by Peter Omondi.',
+    ].join('\n'),
+    chatMessages: [{ senderName: 'Lucy Otieno', message: 'I second the KSh 200 proposal.' }],
+    presentNames: ['Grace Wanjiku', 'Peter Omondi', 'Lucy Otieno'],
+    absentWithApology: ['David Oliver (Work shift)'],
+    absentWithoutApology: ['Sam Member'],
+    approvedMembers,
+    authoredByName: 'Grace Wanjiku',
+  });
+
+  assert.equal(fallbackDraft.meetingCode, 'SA-MTG-011');
+  assert.equal(fallbackDraft.openingPrayerBy, 'Grace Wanjiku');
+  assert.equal(fallbackDraft.closingPrayerBy, 'Peter Omondi');
+  assert.ok(fallbackDraft.formattedMinutesText.includes('SA-MTG-011'));
+  assert.ok(fallbackDraft.formattedMinutesText.includes('Absent with Apology: David Oliver (Work shift)'));
+  assert.ok(fallbackDraft.formattedMinutesText.includes('Absent Without Apology: Sam Member'));
+  assert.ok(fallbackDraft.confirmedDecisions.includes('KSh 200'));
+  assert.ok(fallbackDraft.suggestedActions.includes('Treasurer to prepare'));
+  assert.ok(fallbackDraft.aobAndClosing.includes('February venue'));
+  assert.ok(fallbackDraft.memberActivities.length >= 2);
+  assert.equal(fallbackDraft.verifiedAttendeesCount, 3);
+  assert.equal(fallbackDraft.absentWithApologyCount, 1);
+  assert.equal(fallbackDraft.absentWithoutApologyCount, 1);
+
+  const noPrayerDraft = buildDeterministicSavaMinutesDraft({
+    meetingTitle: 'Quick Check-in',
+    scheduledDate: '2027-01-18',
+    startTimeEat: '21:10',
+    resolvedAgenda: '1. Status update',
+    meetingCode: 'SA-MTG-012',
+    transcriptText: 'Brief update on ongoing tasks and next Monday schedule.',
+    presentNames: ['Grace Wanjiku'],
+    absentWithApology: [],
+    absentWithoutApology: [],
+    approvedMembers,
+  });
+  assert.equal(noPrayerDraft.openingPrayerBy, '');
+  assert.equal(noPrayerDraft.closingPrayerBy, '');
+  assert.ok(!noPrayerDraft.formattedMinutesText.includes('Member in attendance'));
+
+  // 2. Scheduled Monday wave resolver across EAT windows & off-weeks
+  assert.equal(resolveScheduledMondayWave(Date.UTC(2027, 0, 4, 5, 9, 59)).wave, null);
+  assert.equal(resolveScheduledMondayWave(Date.UTC(2027, 0, 4, 5, 10, 0)).wave, '08:10_EAT');
+  assert.equal(resolveScheduledMondayWave(Date.UTC(2027, 0, 4, 17, 30, 0)).wave, '20:30_EAT');
+  assert.equal(resolveScheduledMondayWave(Date.UTC(2027, 0, 4, 18, 0, 0)).wave, '21:00_EAT');
+  assert.equal(resolveScheduledMondayWave(Date.UTC(2027, 0, 11, 18, 0, 0)).isMeetingMonday, false);
+  assert.equal(resolveScheduledMondayWave(Date.UTC(2027, 0, 5, 18, 0, 0)).isMeetingMonday, false);
+
+  const plan0810 = buildScheduledDispatchPlan('2027-01-04', '08:10_EAT');
+  const plan2030 = buildScheduledDispatchPlan('2027-01-04', '20:30_EAT');
+  const plan2100 = buildScheduledDispatchPlan('2027-01-04', '21:00_EAT');
+  assert.ok(plan0810 && plan2030 && plan2100);
+  assert.equal(plan0810.agenda, plan2030.agenda);
+  assert.equal(plan2030.agenda, plan2100.agenda);
+  assert.equal(plan0810.opensAtIso, plan2100.opensAtIso);
+  assert.equal(plan0810.noticeDocId, 'auto_meet_2027-01-04_0810');
+  assert.equal(plan2030.noticeDocId, 'auto_meet_2027-01-04_2030');
+  assert.equal(plan2100.noticeDocId, 'auto_meet_2027-01-04_2100');
+
+  // 3. Free GitHub Actions workflow YAML exists with all 3 Monday UTC cron slots
+  const workflowSrc = readFileSync(
+    resolve(process.cwd(), '.github/workflows/monday-connect-dispatch.yml'),
+    'utf-8'
+  );
+  assert.ok(workflowSrc.includes("cron: '10 5 * * 1'"));
+  assert.ok(workflowSrc.includes("cron: '30 17 * * 1'"));
+  assert.ok(workflowSrc.includes("cron: '0 18 * * 1'"));
+  assert.ok(workflowSrc.includes('/api/connect/run-scheduled-dispatch'));
+
+  // 4. Live in-process Express HTTP verification of POST /api/connect/run-scheduled-dispatch
+  const prevSecret = process.env.CONNECT_DISPATCH_SECRET;
+  const prevServiceJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+  const app = express();
+  app.use('/api/connect', createConnectRouter());
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>((res) => server.once('listening', () => res()));
+  const addr = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}/api/connect/run-scheduled-dispatch`;
+
+  try {
+    // 4a. Unconfigured secret -> 503 fail-closed
+    delete process.env.CONNECT_DISPATCH_SECRET;
+    delete process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+    const res503 = await fetch(baseUrl, { method: 'POST' });
+    assert.equal(res503.status, 503);
+
+    // 4b. Wrong / missing secret -> 401 rejected
+    process.env.CONNECT_DISPATCH_SECRET = 'test-cron-secret-2027';
+    const res401Missing = await fetch(baseUrl, { method: 'POST' });
+    assert.equal(res401Missing.status, 401);
+    const res401Wrong = await fetch(baseUrl, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer wrong-secret' },
+    });
+    assert.equal(res401Wrong.status, 401);
+
+    // 4c. Off-week Monday -> 200 skipped
+    const resSkip = await fetch(baseUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer test-cron-secret-2027',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ nowIso: '2027-01-11T18:00:00.000Z', dryRun: true }),
+    });
+    assert.equal(resSkip.status, 200);
+    const skipJson = (await resSkip.json()) as { ok: boolean; skipped: boolean };
+    assert.equal(skipJson.ok, true);
+    assert.equal(skipJson.skipped, true);
+
+    // 4d. Meeting Monday dry-runs prove 8:10 & 8:30 locked, 9:00 open, identical agenda
+    const res0810 = await fetch(baseUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer test-cron-secret-2027',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ nowIso: '2027-01-04T05:10:00.000Z', dryRun: true }),
+    });
+    const j0810 = (await res0810.json()) as {
+      ok: boolean;
+      dryRun: boolean;
+      activationGate: { isOpen: boolean };
+      plan: { wave: string; agenda: string; noticeDocId: string };
+    };
+    assert.equal(res0810.status, 200);
+    assert.equal(j0810.dryRun, true);
+    assert.equal(j0810.plan.wave, '08:10_EAT');
+    assert.equal(j0810.activationGate.isOpen, false);
+
+    const res2030 = await fetch(baseUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer test-cron-secret-2027',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ nowIso: '2027-01-04T17:30:00.000Z', dryRun: true }),
+    });
+    const j2030 = (await res2030.json()) as {
+      activationGate: { isOpen: boolean };
+      plan: { wave: string; agenda: string };
+    };
+    assert.equal(res2030.status, 200);
+    assert.equal(j2030.plan.wave, '20:30_EAT');
+    assert.equal(j2030.activationGate.isOpen, false);
+    assert.equal(j2030.plan.agenda, j0810.plan.agenda);
+
+    const res2100 = await fetch(baseUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer test-cron-secret-2027',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ nowIso: '2027-01-04T18:00:00.000Z', dryRun: true }),
+    });
+    const j2100 = (await res2100.json()) as {
+      activationGate: { isOpen: boolean };
+      plan: { wave: string; agenda: string };
+    };
+    assert.equal(res2100.status, 200);
+    assert.equal(j2100.plan.wave, '21:00_EAT');
+    assert.equal(j2100.activationGate.isOpen, true);
+    assert.equal(j2100.plan.agenda, j0810.plan.agenda);
+
+    // 4e. Live call without FIREBASE_SERVICE_ACCOUNT_JSON -> honest 202 wake-up response
+    const res202 = await fetch(baseUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer test-cron-secret-2027',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ nowIso: '2027-01-04T05:10:00.000Z', dryRun: false }),
+    });
+    const j202 = (await res202.json()) as {
+      ok: boolean;
+      wakeUpOk: boolean;
+      persistenceReady: boolean;
+    };
+    assert.equal(res202.status, 202);
+    assert.equal(j202.ok, true);
+    assert.equal(j202.wakeUpOk, true);
+    assert.equal(j202.persistenceReady, false);
+  } finally {
+    if (prevSecret === undefined) delete process.env.CONNECT_DISPATCH_SECRET;
+    else process.env.CONNECT_DISPATCH_SECRET = prevSecret;
+    if (prevServiceJson === undefined) delete process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+    else process.env.FIREBASE_SERVICE_ACCOUNT_JSON = prevServiceJson;
+    await new Promise<void>((res) => server.close(() => res()));
+  }
+});
+
+
+
+
+
+
+
+
+test('Success Allies Connect: Google-Meet lifecycle, pre-start lock, 50-60m blinking warning, EAT timestamps & HTTP routes', async () => {
+  // 1. EAT timestamp formatting & midnight rollover check (UTC+3)
+  assert.equal(formatIsoToEatTime('2026-12-26T18:10:00.000Z'), '21:10 EAT');
+  assert.equal(formatIsoToEatTime('2026-12-26T18:10:45.000Z', true), '21:10:45 EAT');
+  assert.equal(formatIsoToEatDateTime('2026-12-26T22:15:00.000Z'), '2026-12-27 01:15 EAT');
+  assert.equal(parseEatScheduledStartMs('2026-12-26', '21:10'), Date.UTC(2026, 11, 26, 18, 10, 0));
+
+  // 2. Blinking red warning appears ONLY at 50:00 after meeting starts and disappears at 60:00
+  const startIso = '2026-12-26T18:10:00.000Z'; // 21:10 EAT
+  const startMs = Date.parse(startIso);
+  const at49m59s = computeConnectMeetingCountdown({
+    scheduledDate: '2026-12-26',
+    startTime: '21:10',
+    expectedDurationMinutes: 60,
+    startedAtIso: startIso,
+    nowMs: startMs + (49 * 60 + 59) * 1000,
+  });
+  assert.equal(at49m59s.status, 'active');
+  assert.equal(at49m59s.isFinalTenMinutesWarning, false);
+
+  const at50m00s = computeConnectMeetingCountdown({
+    scheduledDate: '2026-12-26',
+    startTime: '21:10',
+    expectedDurationMinutes: 60,
+    startedAtIso: startIso,
+    nowMs: startMs + 50 * 60 * 1000,
+  });
+  assert.equal(at50m00s.status, 'warning_10min');
+  assert.equal(at50m00s.isFinalTenMinutesWarning, true);
+
+  const at59m59s = computeConnectMeetingCountdown({
+    scheduledDate: '2026-12-26',
+    startTime: '21:10',
+    expectedDurationMinutes: 60,
+    startedAtIso: startIso,
+    nowMs: startMs + (59 * 60 + 59) * 1000,
+  });
+  assert.equal(at59m59s.status, 'warning_10min');
+  assert.equal(at59m59s.isFinalTenMinutesWarning, true);
+
+  const at60m00s = computeConnectMeetingCountdown({
+    scheduledDate: '2026-12-26',
+    startTime: '21:10',
+    expectedDurationMinutes: 60,
+    startedAtIso: startIso,
+    nowMs: startMs + 60 * 60 * 1000,
+  });
+  assert.equal(at60m00s.status, 'overtime');
+  assert.equal(at60m00s.isFinalTenMinutesWarning, false);
+
+  const at68HoursOvertime = computeConnectMeetingCountdown({
+    scheduledDate: '2026-12-23',
+    startTime: '20:10',
+    expectedDurationMinutes: 60,
+    startedAtIso: '2026-12-23T17:10:00.000Z',
+    nowMs: Date.UTC(2026, 11, 26, 14, 52, 19),
+  });
+  assert.equal(at68HoursOvertime.status, 'overtime');
+  assert.equal(at68HoursOvertime.isFinalTenMinutesWarning, false);
+
+  // 3. Dashboard never shows empty ghost 'live' rooms as LIVE NOW
+  const staleNowMs = Date.UTC(2026, 11, 26, 18, 20, 0); // 21:20 EAT
+  const ghost1 = classifyConnectMeetingForDashboard({
+    meeting: {
+      meetingId: 'sac_ghost_11111111',
+      title: 'This is to test Success Allies Connect',
+      status: 'live',
+      scheduledDate: '2026-12-23',
+      startTime: '20:10',
+      startedAtIso: '2026-12-23T17:10:00.000Z',
+      endedByName: '',
+    },
+    participants: [
+      {
+        meetingId: 'sac_ghost_11111111',
+        memberUid: 'sec_1',
+        isConnected: true,
+        lastJoinedAtIso: '2026-12-23T17:11:00.000Z',
+        updatedAt: '2026-12-23T17:12:00.000Z',
+      },
+    ],
+    nowMs: staleNowMs,
+  });
+  assert.equal(ghost1.bucket, 'ended');
+  assert.equal(ghost1.liveCount, 0);
+  assert.equal(ghost1.isStaleGhostLive, true);
+  assert.equal(
+    isConnectParticipantFresh(
+      {
+        isConnected: true,
+        lastJoinedAtIso: '2026-12-23T17:11:00.000Z',
+        updatedAt: '2026-12-23T17:12:00.000Z',
+      },
+      staleNowMs
+    ),
+    false
+  );
+
+  // Live meeting with fresh heartbeat within 150s shows LIVE NOW with verified count
+  const genuinelyLive = classifyConnectMeetingForDashboard({
+    meeting: {
+      meetingId: 'sac_live_22222222',
+      title: 'Active Weekly Review',
+      status: 'live',
+      scheduledDate: '2026-12-26',
+      startTime: '21:10',
+      startedAtIso: '2026-12-26T18:10:05.000Z',
+      endedByName: '',
+    },
+    participants: [
+      {
+        meetingId: 'sac_live_22222222',
+        memberUid: 'sec_1',
+        isConnected: true,
+        lastJoinedAtIso: '2026-12-26T18:19:30.000Z',
+        updatedAt: '2026-12-26T18:19:30.000Z',
+      },
+    ],
+    nowMs: staleNowMs,
+  });
+  assert.equal(genuinelyLive.bucket, 'live');
+  assert.equal(genuinelyLive.liveCount, 1);
+
+  // Scheduled meeting before start time is strictly blocked
+  const earlyGate = evaluateConnectMeetingJoinWindow({
+    title: 'Upcoming Sitting',
+    status: 'scheduled',
+    scheduledDate: '2026-12-26',
+    startTime: '21:30',
+    nowMs: staleNowMs, // 21:20 EAT (10 min early)
+  });
+  assert.equal(earlyGate.allowed, false);
+  assert.equal(earlyGate.reason, 'before_start');
+
+  // 4. End-to-end Express route tests: pre-start 403, last-person /leave immediate expiry + Egress stop, /reconcile-live, and recording empty block
+  process.env.LIVEKIT_API_KEY = process.env.LIVEKIT_API_KEY || 'devkey_test';
+  process.env.LIVEKIT_API_SECRET = process.env.LIVEKIT_API_SECRET || 'devsecret_test_min_32_characters_long';
+  process.env.CONNECT_RECORDING_BUCKET = process.env.CONNECT_RECORDING_BUCKET || 'test-bucket';
+  process.env.CONNECT_RECORDING_ACCESS_KEY = process.env.CONNECT_RECORDING_ACCESS_KEY || 'test-ak';
+  process.env.CONNECT_RECORDING_SECRET_KEY = process.env.CONNECT_RECORDING_SECRET_KEY || 'test-sk';
+
+  let simulatedNowMs = Date.UTC(2026, 11, 26, 18, 0, 0); // 21:00 EAT
+  let callerUid = 'chair_uid';
+  let callerRole = 'chairperson';
+  const meetingsDb = new Map<string, Record<string, unknown>>([
+    [
+      'sac_sched_future01',
+      {
+        id: 'sac_sched_future01',
+        meetingId: 'sac_sched_future01',
+        roomName: 'sac_sched_future01',
+        title: 'Scheduled Sitting',
+        scheduledDate: '2026-12-26',
+        startTime: '21:10',
+        expectedDurationMinutes: 60,
+        status: 'scheduled',
+        admissionMode: 'approved_members',
+        allowMemberScreenShare: false,
+        secretaryCanRecord: true,
+        allowedPresenterUids: [],
+        admittedUids: ['chair_uid'],
+        activeRecordingId: '',
+        recordingActive: false,
+        recordingCount: 0,
+        startedAtIso: '',
+        endedByName: '',
+      },
+    ],
+    [
+      'sac_ghost_stale01',
+      {
+        id: 'sac_ghost_stale01',
+        meetingId: 'sac_ghost_stale01',
+        roomName: 'sac_ghost_stale01',
+        title: 'Stale Ghost Meeting 1',
+        scheduledDate: '2026-12-23',
+        startTime: '20:10',
+        status: 'live',
+        startedAtIso: '2026-12-23T17:10:00.000Z',
+        recordingActive: true,
+        activeRecordingId: 'rec_ghost_1',
+        recordingCount: 0,
+      },
+    ],
+  ]);
+  const participantsDb = new Map<string, Record<string, unknown>>([
+    [
+      'sac_ghost_stale01_sec_uid',
+      {
+        id: 'sac_ghost_stale01_sec_uid',
+        meetingId: 'sac_ghost_stale01',
+        memberUid: 'sec_uid',
+        isConnected: true,
+        lastJoinedAtIso: '2026-12-23T17:10:00.000Z',
+        updatedAt: '2026-12-23T17:11:00.000Z',
+      },
+    ],
+  ]);
+  const recordingsDb = new Map<string, Record<string, unknown>>([
+    [
+      'rec_ghost_1',
+      {
+        id: 'rec_ghost_1',
+        recordingId: 'rec_ghost_1',
+        egressId: 'EG_ghost_1',
+        status: 'recording',
+        startedAtIso: '2026-12-23T17:12:00.000Z',
+      },
+    ],
+  ]);
+  const livekitRooms = new Map<string, Array<{ identity: string }>>([
+    ['sac_ghost_stale01', []], // 0 real humans inside LiveKit room!
+  ]);
+  const stoppedEgressIds: string[] = [];
+
+  const router = createConnectRouter({
+    getNowMs: () => simulatedNowMs,
+    verifyCallerMiddleware: (req, _res, next) => {
+      (req as unknown as { caller: Record<string, unknown> }).caller = {
+        uid: callerUid,
+        email: `${callerUid}@example.com`,
+        emailVerified: true,
+        idToken: 'test-token',
+        displayName: callerUid === 'chair_uid' ? 'Chairperson' : 'Member Two',
+        role: callerRole,
+        status: 'approved',
+        memberCode: 'SA-01',
+      };
+      next();
+    },
+    getDoc: async (col, id) => {
+      if (col === 'connectMeetings') return meetingsDb.get(id) || null;
+      if (col === 'connectParticipants') return participantsDb.get(id) || null;
+      if (col === 'connectRecordings') return recordingsDb.get(id) || null;
+      return null;
+    },
+    queryCollection: async (col, filters) => {
+      const source =
+        col === 'connectMeetings'
+          ? [...meetingsDb.values()]
+          : col === 'connectParticipants'
+            ? [...participantsDb.values()]
+            : [];
+      return source.filter((doc) =>
+        filters.every((f) => doc[f.field] === f.value)
+      );
+    },
+    commitWrite: async (writes) => {
+      for (const w of writes) {
+        const targetMap =
+          w.collection === 'connectMeetings'
+            ? meetingsDb
+            : w.collection === 'connectParticipants'
+              ? participantsDb
+              : w.collection === 'connectRecordings'
+                ? recordingsDb
+                : null;
+        if (!targetMap) continue;
+        const existing = targetMap.get(w.docId) || {};
+        targetMap.set(w.docId, { ...existing, ...w.data });
+      }
+    },
+    listLiveKitParticipants: async (_cfg, roomName) => livekitRooms.get(roomName) || [],
+    deleteLiveKitRoom: async (_cfg, roomName) => {
+      livekitRooms.delete(roomName);
+    },
+    stopEgressById: async (_cfg, egressId) => {
+      stoppedEgressIds.push(egressId);
+      return { fileSizeBytes: 2048, durationSeconds: 120 };
+    },
+  });
+
+  const app = express();
+  app.use('/api/connect', router);
+  const server = http.createServer(app);
+  await new Promise<void>((resolveListen) => server.listen(0, '127.0.0.1', resolveListen));
+
+  try {
+    const addr = server.address() as { port: number };
+    const baseUrl = `http://127.0.0.1:${addr.port}/api/connect`;
+
+    // 4a. Before 21:10 EAT (at 21:00 EAT): /token and /controls set_live must reject with 403 beforeStart
+    const earlyTokenResp = await fetch(`${baseUrl}/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ meetingId: 'sac_sched_future01' }),
+    });
+    assert.equal(earlyTokenResp.status, 403);
+    const earlyTokenJson = (await earlyTokenResp.json()) as { beforeStart?: boolean };
+    assert.equal(earlyTokenJson.beforeStart, true);
+
+    const earlyLiveResp = await fetch(`${baseUrl}/controls`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ meetingId: 'sac_sched_future01', action: 'set_live' }),
+    });
+    assert.equal(earlyLiveResp.status, 403);
+
+    // 4b. /reconcile-live expires ghost room and cleans up recording + participant row
+    const reconcileResp = await fetch(`${baseUrl}/reconcile-live`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+    });
+    assert.equal(reconcileResp.status, 200);
+    const reconcileJson = (await reconcileResp.json()) as {
+      expiredMeetingIds: string[];
+      liveCounts: Record<string, number>;
+    };
+    assert.ok(reconcileJson.expiredMeetingIds.includes('sac_ghost_stale01'));
+    assert.equal(meetingsDb.get('sac_ghost_stale01')?.status, 'ended');
+    assert.equal(meetingsDb.get('sac_ghost_stale01')?.recordingActive, false);
+    assert.equal(participantsDb.get('sac_ghost_stale01_sec_uid')?.isConnected, false);
+    assert.ok(stoppedEgressIds.includes('EG_ghost_1'));
+
+    // 4c. Advance clock to 21:10 EAT -> /token & set_live succeed, 2 users join, 1 leaves (stays live), last leaves (expires immediately!)
+    simulatedNowMs = Date.UTC(2026, 11, 26, 18, 10, 5);
+    const openTokenResp = await fetch(`${baseUrl}/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ meetingId: 'sac_sched_future01' }),
+    });
+    assert.equal(openTokenResp.status, 200);
+
+    // Recording before anyone joins live room is blocked (409)
+    const preLiveRecResp = await fetch(`${baseUrl}/recording/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ meetingId: 'sac_sched_future01' }),
+    });
+    assert.equal(preLiveRecResp.status, 409);
+
+    livekitRooms.set('sac_sched_future01', [
+      { identity: 'chair_uid' },
+      { identity: 'member_2' },
+    ]);
+    participantsDb.set('sac_sched_future01_chair_uid', {
+      meetingId: 'sac_sched_future01',
+      memberUid: 'chair_uid',
+      isConnected: true,
+    });
+    participantsDb.set('sac_sched_future01_member_2', {
+      meetingId: 'sac_sched_future01',
+      memberUid: 'member_2',
+      isConnected: true,
+    });
+
+    const setLiveResp = await fetch(`${baseUrl}/controls`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ meetingId: 'sac_sched_future01', action: 'set_live' }),
+    });
+    assert.equal(setLiveResp.status, 200);
+    assert.equal(meetingsDb.get('sac_sched_future01')?.status, 'live');
+
+    // Chair leaves while member_2 is still in the room -> NOT expired yet
+    const leaveFirstResp = await fetch(`${baseUrl}/leave`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ meetingId: 'sac_sched_future01' }),
+    });
+    const leaveFirstJson = (await leaveFirstResp.json()) as {
+      expired: boolean;
+      remainingParticipants: number;
+    };
+    assert.equal(leaveFirstJson.expired, false);
+    assert.equal(leaveFirstJson.remainingParticipants, 1);
+    assert.equal(meetingsDb.get('sac_sched_future01')?.status, 'live');
+
+    // Last participant (member_2) leaves -> expires immediately!
+    livekitRooms.set('sac_sched_future01', [{ identity: 'member_2' }]);
+    callerUid = 'member_2';
+    callerRole = 'member';
+    const leaveLastResp = await fetch(`${baseUrl}/leave`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ meetingId: 'sac_sched_future01' }),
+    });
+    const leaveLastJson = (await leaveLastResp.json()) as {
+      expired: boolean;
+      remainingParticipants: number;
+    };
+    assert.equal(leaveLastJson.expired, true);
+    assert.equal(leaveLastJson.remainingParticipants, 0);
+    assert.equal(meetingsDb.get('sac_sched_future01')?.status, 'ended');
+    assert.equal(participantsDb.get('sac_sched_future01_member_2')?.isConnected, false);
+
+    // Reusing expired link must be blocked with 410 Gone
+    const reuseExpiredResp = await fetch(`${baseUrl}/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ meetingId: 'sac_sched_future01' }),
+    });
+    assert.equal(reuseExpiredResp.status, 410);
+  } finally {
+    await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+  }
+});
+
+test('Incoming Agendas (2027-01-04 onward) catalog, search, and day agenda resolver work accurately', () => {
+  assert.equal(APPROVED_2027_MEETINGS.length, 33);
+  const jan4Slot = getApproved2027MeetingByDate('2027-01-04');
+  assert.ok(jan4Slot);
+  assert.equal(jan4Slot.meetingNumber, 'SA-2027-01');
+
+  const resolvedFromRoadmap = resolveConnectDayAgenda({
+    scheduledDate: '2027-01-04',
+    connectAgenda: '',
+    governanceMeetings: [],
+  });
+  assert.equal(resolvedFromRoadmap.roadmapSlot?.meetingNumber, 'SA-2027-01');
+  assert.equal(resolvedFromRoadmap.agendaText, jan4Slot.defaultAgenda);
+  assert.ok(resolvedFromRoadmap.sourceLabel.includes('SA-2027-01'));
+
+  const resolvedFromGov = resolveConnectDayAgenda({
+    scheduledDate: '2027-01-04',
+    connectAgenda: 'None',
+    governanceMeetings: [
+      { date: '2027-01-04', title: 'Kickoff', agenda: 'Custom governance kickoff agenda' },
+    ],
+  });
+  assert.equal(resolvedFromGov.agendaText, 'Custom governance kickoff agenda');
+  assert.equal(resolvedFromGov.sourceLabel, 'Secretary Scheduled Meeting Agenda');
+
+  const allCatalog = buildUpcomingAgendasCatalog({
+    fromDateIso: '2026-12-26',
+    sourceFilter: 'roadmap',
+  });
+  assert.equal(allCatalog.length, 33);
+  assert.equal(allCatalog[0].date, '2027-01-04');
+
+  const searchJan4 = buildUpcomingAgendasCatalog({
+    fromDateIso: '2026-12-26',
+    searchQuery: 'SA-2027-01',
+    sourceFilter: 'all',
+    connectMeetings: [
+      {
+        meetingId: 'sac_kickoff_2027',
+        title: 'Kickoff Live Room',
+        scheduledDate: '2027-01-04',
+        startTime: '21:10',
+        agenda: '',
+        status: 'scheduled',
+      },
+    ],
+  });
+  assert.ok(searchJan4.some((i) => i.source === 'connect_room' && i.meetingNumber === 'SA-2027-01'));
+  assert.ok(
+    searchJan4.some((i) => i.source === 'stored_2027_roadmap' && i.meetingNumber === 'SA-2027-01')
+  );
+});
+
+test('SAVA speaker identification formats and extracts member codes (SA001, SA002, SA003) and prayer leaders', () => {
+  const formattedLine = formatTranscriptSegmentLine({
+    id: 'seg_1',
+    speakerUid: 'u3',
+    speakerCode: 'SA003',
+    speakerName: 'Alice Wambui',
+    text: 'Opening prayer: let us pray to open the meeting.',
+    timestampEat: '21:10:05 EAT',
+    createdAtMs: 1700000000000,
+  });
+  assert.equal(
+    formattedLine,
+    '[21:10:05 EAT] [SA003] Alice Wambui: Opening prayer: let us pray to open the meeting.'
+  );
+
+  const approvedMembers = [
+    { displayName: 'Zacheus Okoth', memberCode: 'SA001' },
+    { displayName: 'Brian Otieno', memberCode: 'SA002' },
+    { displayName: 'Alice Wambui', memberCode: 'SA003' },
+  ];
+  const transcript = [
+    '[21:10:05 EAT] [SA003] Alice Wambui: Opening prayer led by Member SA003.',
+    '[21:12:00 EAT] [SA001] Zacheus Okoth: Presented the 2027 kickoff roadmap.',
+    '[21:15:30 EAT] SA002: Seconded the proposal to confirm fortnightly sitting rules.',
+    '[21:58:00 EAT] [SA002] Brian Otieno: Closing prayer was led by Brian Otieno.',
+  ].join('\n');
+
+  const insights = extractMeetingInsightsFromTranscript(transcript, approvedMembers);
+  assert.equal(insights.openingPrayerBy, 'Alice Wambui');
+  assert.equal(insights.closingPrayerBy, 'Brian Otieno');
+  assert.ok(insights.memberActivities.some((a) => a.includes('SA001')));
+  assert.ok(insights.memberActivities.some((a) => a.includes('SA002')));
+  assert.ok(insights.memberActivities.some((a) => a.includes('SA003')));
+
+  const draft = buildDeterministicSavaMinutesDraft({
+    meetingTitle: '2027 Kickoff Sitting',
+    scheduledDate: '2027-01-04',
+    startTimeEat: '21:10',
+    resolvedAgenda: '1. Opening prayer\n2. 2027 strategy kickoff',
+    meetingCode: 'SA-2027-01',
+    transcriptText: transcript,
+    presentNames: ['Zacheus Okoth', 'Brian Otieno', 'Alice Wambui'],
+    absentWithApology: [],
+    absentWithoutApology: [],
+    approvedMembers,
+    authoredByName: 'Zacheus Okoth',
+  });
+  assert.equal(draft.openingPrayerBy, 'Alice Wambui');
+  assert.equal(draft.closingPrayerBy, 'Brian Otieno');
+  assert.ok(draft.formattedMinutesText.includes('2027 strategy kickoff'));
+});
+
+test('SAVA free-tier Gemini Interactions API and Connect/Secretary UI workflows are properly wired', () => {
+  const routesSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'server/connectRoutes.ts'),
+    'utf8'
+  );
+  assert.ok(routesSrc.includes('ai.interactions.create'));
+  assert.ok(!routesSrc.includes('ai.models.generateContent'));
+  assert.ok(routesSrc.includes('gemini-3.5-flash-lite'));
+  assert.ok(routesSrc.includes('resolveConnectDayAgenda'));
+
+  const connectSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/connect/ConnectWorkspace.tsx'),
+    'utf8'
+  );
+  assert.ok(connectSrc.includes("key: 'agendas'"));
+  assert.ok(connectSrc.includes('buildUpcomingAgendasCatalog'));
+  assert.ok(connectSrc.includes('onSavaDraftAutoGenerated'));
+
+  const roomSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/connect/ConnectLiveRoom.tsx'),
+    'utf8'
+  );
+  assert.ok(roomSrc.includes('handleToggleSavaRecord'));
+  assert.ok(roomSrc.includes('runAutoSavaMinutesGeneration'));
+  assert.ok(roomSrc.includes('sava_record_control'));
+  assert.ok(roomSrc.includes('formatTranscriptSegmentLine'));
+
+  const modalSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/connect/ConnectSavaMinutesModal.tsx'),
+    'utf8'
+  );
+  assert.ok(modalSrc.includes('Send Directly to Chairperson for Approval'));
+  assert.ok(modalSrc.includes('connectTranscripts'));
+
+  const secSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/SecretaryWorkspace.tsx'),
+    'utf8'
+  );
+  assert.ok(secSrc.includes('handleDirectSubmitDraftToChairperson'));
+  assert.ok(secSrc.includes('Send Directly to Chairperson'));
+});
+
+test('POST /api/connect/sava-minutes resolves 2027-01-04 agenda and identifies SA001/SA002/SA003 speakers', async () => {
+  const prevGeminiKey = process.env.GEMINI_API_KEY;
+  const prevApiKey = process.env.API_KEY;
+  delete process.env.GEMINI_API_KEY;
+  delete process.env.API_KEY;
+
+  const router = createConnectRouter({
+    verifyCallerMiddleware: (req, _res, next) => {
+      (req as unknown as { caller: Record<string, unknown> }).caller = {
+        uid: 'sec_uid',
+        email: 'sec@example.com',
+        emailVerified: true,
+        idToken: 'test-token',
+        displayName: 'Zacheus Okoth',
+        role: 'secretary',
+        status: 'approved',
+        memberCode: 'SA001',
+      };
+      next();
+    },
+    getDoc: async (col, id) => {
+      if (col === 'connectMeetings' && id === 'sac_jan4_2027') {
+        return {
+          meetingId: 'sac_jan4_2027',
+          title: '2027 Opening Sitting',
+          scheduledDate: '2027-01-04',
+          startTime: '21:10',
+          agenda: '',
+          description: 'First fortnightly sitting of 2027',
+          status: 'ended',
+        };
+      }
+      return null;
+    },
+    queryCollection: async (col) => {
+      if (col === 'connectConsents') {
+        return [{ meetingId: 'sac_jan4_2027', aiTranscriptionConsent: 'granted' }];
+      }
+      if (col === 'connectAttendance') {
+        return [
+          { meetingId: 'sac_jan4_2027', memberUid: 'u1', memberName: 'Zacheus Okoth', durationSeconds: 3000 },
+          { meetingId: 'sac_jan4_2027', memberUid: 'u2', memberName: 'Brian Otieno', durationSeconds: 2900 },
+          { meetingId: 'sac_jan4_2027', memberUid: 'u3', memberName: 'Alice Wambui', durationSeconds: 2950 },
+        ];
+      }
+      if (col === 'directory') {
+        return [
+          { uid: 'u1', displayName: 'Zacheus Okoth', memberCode: 'SA001', role: 'secretary', status: 'approved' },
+          { uid: 'u2', displayName: 'Brian Otieno', memberCode: 'SA002', role: 'chairperson', status: 'approved' },
+          { uid: 'u3', displayName: 'Alice Wambui', memberCode: 'SA003', role: 'member', status: 'approved' },
+        ];
+      }
+      return [];
+    },
+    commitWrite: async () => undefined,
+  });
+
+  const app = express();
+  app.use('/api/connect', router);
+  const server = http.createServer(app);
+  await new Promise<void>((resolveListen) => server.listen(0, '127.0.0.1', resolveListen));
+
+  try {
+    const addr = server.address() as { port: number };
+    const resp = await fetch(`http://127.0.0.1:${addr.port}/api/connect/sava-minutes`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        meetingId: 'sac_jan4_2027',
+        aiConsentConfirmed: true,
+        transcriptText: [
+          '[21:10:05 EAT] [SA003] Alice Wambui: Opening prayer led by Member SA003.',
+          '[21:12:10 EAT] [SA001] Zacheus Okoth: Presented the 2027 kickoff agenda.',
+          '[21:20:00 EAT] [SA002] Brian Otieno: Seconded the resolution and led the closing prayer.',
+        ].join('\n'),
+      }),
+    });
+    assert.equal(resp.status, 200);
+    const json = (await resp.json()) as {
+      model: string;
+      fallbackUsed: boolean;
+      draft: {
+        openingPrayerBy: string;
+        closingPrayerBy: string;
+        memberActivities: string[];
+        formattedMinutesText: string;
+      };
+    };
+    assert.equal(json.model, 'sava_deterministic_fallback');
+    assert.equal(json.fallbackUsed, true);
+    assert.equal(json.draft.openingPrayerBy, 'Alice Wambui');
+    assert.equal(json.draft.closingPrayerBy, 'Brian Otieno');
+    assert.ok(json.draft.memberActivities.some((a) => a.includes('SA001')));
+    assert.ok(json.draft.memberActivities.some((a) => a.includes('SA002')));
+    assert.ok(json.draft.memberActivities.some((a) => a.includes('SA003')));
+    const jan4AgendaTitle = getApproved2027MeetingByDate('2027-01-04')!.agendaPoints[0];
+    assert.ok(json.draft.formattedMinutesText.includes(jan4AgendaTitle.slice(0, 24)));
+  } finally {
+    await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+    if (prevGeminiKey !== undefined) process.env.GEMINI_API_KEY = prevGeminiKey;
+    if (prevApiKey !== undefined) process.env.API_KEY = prevApiKey;
+  }
 });
 
 

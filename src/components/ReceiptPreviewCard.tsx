@@ -130,33 +130,33 @@ export function ReceiptPreviewCard({
     .join('\n');
 
   return (
-    <div className="w-full max-w-[560px] mx-auto space-y-3 font-sans">
-      {/* Official Financial Receipt Canvas matching Sample Design */}
+    <div className="w-full max-w-[540px] mx-auto space-y-3 font-sans">
+      {/* Official Financial Receipt Canvas matching Sample Design Reference */}
       <div className="relative overflow-hidden rounded-xl border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#142018] shadow-md print:shadow-none print:border-[#0E6B38]">
-        {/* 1. Forest Green (#0E6B38) Header + Gold Accent Bar (#C88A14) */}
+        {/* 1. Forest Green (#0E6B38) Header + Circular Gold-Ringed Emblem + Gold Accent Bar (#C88A14) */}
         <div className="bg-[#0E6B38] px-5 py-4 sm:py-5 flex items-center gap-3.5 sm:gap-4 text-white">
-          <div className="w-12 h-12 sm:w-14 sm:h-14 rounded-full bg-white ring-2 ring-[#E5B842]/70 p-0.5 shrink-0 overflow-hidden flex items-center justify-center shadow-xs">
+          <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-full bg-[#0E6B38] ring-2 ring-[#E5B842] shrink-0 overflow-hidden flex items-center justify-center shadow-sm">
             <img
               src="/success-allies-logo.jpg"
-              alt="Success Allies Emblem"
-              className="w-full h-full object-contain rounded-full"
+              alt="Success Allies Official Logo"
+              className="w-full h-full object-cover scale-[1.06] rounded-full"
             />
           </div>
           <div className="leading-tight">
             <h1 className="text-xl sm:text-2xl font-black uppercase tracking-wider text-white">
               SUCCESS ALLIES
             </h1>
-            <p className="text-[11px] sm:text-xs font-semibold tracking-widest text-white/90 uppercase mt-0.5">
+            <p className="text-[11px] sm:text-xs font-semibold tracking-widest text-white/95 uppercase mt-0.5">
               OFFICIAL PAYMENT RECEIPT
             </p>
           </div>
         </div>
-        <div className="h-[3px] w-full bg-[#C88A14]" />
+        <div className="h-[3.5px] w-full bg-[#C88A14]" />
 
         {/* 2. Payment Status Banner */}
         <div className="px-5 pt-4">
           {isSampleDemo ? (
-            <div className="rounded-lg border-2 border-[#E5B842] bg-[#FEF9ED] px-4 py-2 text-center text-[#8A5A00] font-bold text-xs sm:text-sm tracking-wide uppercase shadow-2xs">
+            <div className="rounded-lg border-2 border-[#C88A14] bg-[#FEF9ED] px-4 py-2 text-center text-[#8A5A00] font-bold text-xs sm:text-sm tracking-wide uppercase shadow-2xs">
               SAMPLE DESIGN ONLY • NOT A VALID PAYMENT RECEIPT
             </div>
           ) : isVoided ? (
@@ -172,21 +172,21 @@ export function ReceiptPreviewCard({
               )}
             </div>
           ) : (
-            <div className="rounded-lg border-2 border-[#0E6B38]/30 dark:border-[#10B981]/50 bg-[#F4F9F5] dark:bg-[#0E2819] px-4 py-2 text-center text-[#0E6B38] dark:text-[#6EE7A0] font-bold text-xs sm:text-sm tracking-wide uppercase shadow-2xs flex items-center justify-center gap-1.5">
+            <div className="rounded-lg border-2 border-[#0E6B38]/35 dark:border-[#10B981]/50 bg-[#F4F9F5] dark:bg-[#0E2819] px-4 py-2 text-center text-[#0E6B38] dark:text-[#6EE7A0] font-bold text-xs sm:text-sm tracking-wide uppercase shadow-2xs flex items-center justify-center gap-1.5">
               <CheckCircle2 className="w-4 h-4 shrink-0" />
-              CONFIRMED &amp; SEALED • OFFICIAL DIGITAL RECEIPT
+              CONFIRMED &amp; VALID • OFFICIAL DIGITAL RECEIPT
             </div>
           )}
         </div>
 
         {/* Receipt Content Body with Centered Translucent Watermark */}
-        <div className="relative px-5 py-4 space-y-4">
-          <div className="pointer-events-none select-none absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-56 h-56 sm:w-64 sm:h-64 opacity-[0.07] dark:opacity-[0.09] flex items-center justify-center overflow-hidden">
+        <div className="relative px-5 sm:px-6 py-4 space-y-4">
+          <div className="pointer-events-none select-none absolute left-1/2 top-[48%] -translate-x-1/2 -translate-y-1/2 w-64 h-64 sm:w-72 sm:h-72 opacity-[0.075] dark:opacity-[0.09] flex items-center justify-center overflow-hidden rounded-full">
             <img
               src="/success-allies-logo.jpg"
               alt=""
               aria-hidden="true"
-              className="w-full h-full object-contain rounded-full"
+              className="w-full h-full object-cover scale-[1.06] rounded-full"
             />
           </div>
 
@@ -195,25 +195,25 @@ export function ReceiptPreviewCard({
             <h2 className="text-[#0E6B38] dark:text-[#6EE7A0] font-black text-sm tracking-wide uppercase">
               RECEIPT DETAILS
             </h2>
-            <div className="h-[1.5px] w-full bg-[#C88A14] mt-1" />
+            <div className="h-[1.5px] w-full bg-[#C88A14] mt-1.5" />
           </div>
 
-          {/* 4. Official Receipt Fields */}
-          <div className="relative z-10 grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-3 text-left">
-            <div className="sm:col-span-2">
+          {/* 4. Official Receipt Fields — Single-Column Institution Layout Matching Sample */}
+          <div className="relative z-10 space-y-3 text-left">
+            <div>
               <div className="text-[10px] font-bold uppercase tracking-wider text-[#5C7265] dark:text-[#9DB0A2]">
                 RECEIPT NUMBER
               </div>
-              <div className="font-mono-num font-black text-base sm:text-lg text-[#14231B] dark:text-[#EAF2EC] tracking-tight">
+              <div className="font-mono-num font-black text-base sm:text-lg text-[#14231B] dark:text-[#EAF2EC] tracking-tight mt-0.5">
                 {receipt.receiptNumber}
               </div>
             </div>
 
-            <div className="sm:col-span-2">
+            <div>
               <div className="text-[10px] font-bold uppercase tracking-wider text-[#5C7265] dark:text-[#9DB0A2]">
                 DATE &amp; TIME (EAST AFRICA TIME)
               </div>
-              <div className="font-bold text-sm text-[#14231B] dark:text-[#EAF2EC]">
+              <div className="font-bold text-sm sm:text-[15px] text-[#14231B] dark:text-[#EAF2EC] mt-0.5">
                 {eatDateTime}
               </div>
             </div>
@@ -222,7 +222,7 @@ export function ReceiptPreviewCard({
               <div className="text-[10px] font-bold uppercase tracking-wider text-[#5C7265] dark:text-[#9DB0A2]">
                 MEMBER NAME
               </div>
-              <div className="font-black text-sm sm:text-base text-[#14231B] dark:text-[#EAF2EC] uppercase">
+              <div className="font-black text-sm sm:text-[15px] text-[#14231B] dark:text-[#EAF2EC] uppercase mt-0.5">
                 {receipt.memberName}
               </div>
             </div>
@@ -231,7 +231,7 @@ export function ReceiptPreviewCard({
               <div className="text-[10px] font-bold uppercase tracking-wider text-[#5C7265] dark:text-[#9DB0A2]">
                 MEMBER ID
               </div>
-              <div className="font-bold font-mono-num text-sm text-[#14231B] dark:text-[#EAF2EC]">
+              <div className="font-bold font-mono-num text-sm sm:text-[15px] text-[#14231B] dark:text-[#EAF2EC] mt-0.5">
                 {memberCode}
               </div>
             </div>
@@ -240,7 +240,7 @@ export function ReceiptPreviewCard({
               <div className="text-[10px] font-bold uppercase tracking-wider text-[#5C7265] dark:text-[#9DB0A2]">
                 PAYMENT CATEGORY
               </div>
-              <div className="font-bold text-sm text-[#14231B] dark:text-[#EAF2EC]">
+              <div className="font-bold text-sm sm:text-[15px] text-[#14231B] dark:text-[#EAF2EC] mt-0.5">
                 {receipt.category}
               </div>
             </div>
@@ -249,7 +249,7 @@ export function ReceiptPreviewCard({
               <div className="text-[10px] font-bold uppercase tracking-wider text-[#5C7265] dark:text-[#9DB0A2]">
                 PAYMENT METHOD
               </div>
-              <div className="font-bold text-sm text-[#14231B] dark:text-[#EAF2EC]">
+              <div className="font-bold text-sm sm:text-[15px] text-[#14231B] dark:text-[#EAF2EC] mt-0.5">
                 {paymentMethod}
               </div>
             </div>
@@ -258,7 +258,7 @@ export function ReceiptPreviewCard({
               <div className="text-[10px] font-bold uppercase tracking-wider text-[#5C7265] dark:text-[#9DB0A2]">
                 M-PESA TRANSACTION REFERENCE
               </div>
-              <div className="font-mono-num font-bold text-sm text-[#14231B] dark:text-[#EAF2EC] uppercase">
+              <div className="font-mono-num font-bold text-sm sm:text-[15px] text-[#14231B] dark:text-[#EAF2EC] uppercase mt-0.5">
                 {mpesaRef}
               </div>
             </div>
@@ -268,7 +268,7 @@ export function ReceiptPreviewCard({
                 PAYMENT STATUS
               </div>
               <div
-                className={`font-extrabold text-xs sm:text-sm uppercase ${
+                className={`font-extrabold text-xs sm:text-sm uppercase mt-0.5 ${
                   isVoided
                     ? 'text-red-700 dark:text-red-400'
                     : 'text-[#0E6B38] dark:text-[#6EE7A0]'
@@ -280,7 +280,7 @@ export function ReceiptPreviewCard({
           </div>
 
           {/* 5. Prominent Amount Received Box */}
-          <div className="relative z-10 rounded-xl border-2 border-[#C1E0CD] dark:border-[#2D4F37] bg-[#F2F8F4] dark:bg-[#112317] p-4 sm:p-5">
+          <div className="relative z-10 rounded-xl border-2 border-[#C1E0CD] dark:border-[#2D4F37] bg-[#F2F8F4]/95 dark:bg-[#112317] p-4 sm:p-5">
             <div className="text-[11px] font-extrabold uppercase tracking-wider text-[#0E6B38] dark:text-[#6EE7A0]">
               AMOUNT RECEIVED
             </div>
@@ -297,7 +297,7 @@ export function ReceiptPreviewCard({
               </span>
             </div>
             {groupConfig && receipt.savingsSplitKes > 0 && (
-              <div className="mt-2 pt-2 border-t border-[#C1E0CD]/80 dark:border-[#2D4F37] text-[11px] text-[#4B5E52] dark:text-[#9DB0A2] flex flex-wrap justify-between gap-1">
+              <div className="mt-2.5 pt-2 border-t border-[#C1E0CD]/80 dark:border-[#2D4F37] text-[11px] text-[#4B5E52] dark:text-[#9DB0A2] flex flex-wrap justify-between gap-1">
                 <span>
                   Individual Savings ({groupConfig.savingsPercentage}%):{' '}
                   <strong>{formatKes(receipt.savingsSplitKes)}</strong>
@@ -311,8 +311,8 @@ export function ReceiptPreviewCard({
           </div>
 
           {/* 6. QR Code & Digital Signature Verification Block */}
-          <div className="relative z-10 flex flex-col sm:flex-row items-center sm:items-start gap-4 pt-1">
-            <div className="shrink-0 p-1.5 rounded-lg bg-white border border-[#DCE5DC] dark:border-[#2A3D30] shadow-xs">
+          <div className="relative z-10 flex flex-row items-start gap-3.5 sm:gap-4 pt-1">
+            <div className="shrink-0 bg-white rounded">
               {qrDataUrl ? (
                 <img
                   src={qrDataUrl}
@@ -325,14 +325,14 @@ export function ReceiptPreviewCard({
                 </div>
               )}
             </div>
-            <div className="flex-1 text-left space-y-1.5">
+            <div className="flex-1 min-w-0 text-left space-y-1.5">
               <h3 className="font-extrabold text-xs sm:text-sm text-[#0E6B38] dark:text-[#6EE7A0] uppercase tracking-wide">
                 {isSampleDemo ? 'SCAN TO VIEW DEMO DATA' : 'SCAN TO VERIFY LIVE DATA'}
               </h3>
               <p className="text-[11px] sm:text-xs text-[#4B5E52] dark:text-[#9DB0A2] leading-snug">
                 {isSampleDemo
-                  ? 'This sample QR is NOT connected to the live Success Allies ledger.'
-                  : 'Scan with any phone camera or the Treasurer Verification Desk to validate live against Firebase.'}
+                  ? 'This sample QR is NOT connected to the live Success Allies ledger. Live receipts must verify online against a server-signed, immutable ledger record.'
+                  : 'This QR code links directly to the official Success Allies verification portal. Live receipts must verify online against a server-signed, immutable ledger record.'}
               </p>
 
               {/* Digital Signature Verification Status Pill */}
@@ -383,7 +383,7 @@ export function ReceiptPreviewCard({
         <div className="flex flex-wrap gap-2 print:hidden">
           <button
             type="button"
-            onClick={() => void exportReceiptPdf(receipt)}
+            onClick={() => void exportReceiptPdf(receipt, { isSampleDemo })}
             className="flex-1 min-h-[42px] px-4 py-2 rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white text-xs font-bold inline-flex items-center justify-center gap-2 cursor-pointer shadow-xs transition-colors"
           >
             <Download className="w-4 h-4" />
@@ -421,3 +421,4 @@ export function ReceiptPreviewCard({
     </div>
   );
 }
+
